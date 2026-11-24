@@ -464,3 +464,43 @@ def test_points_at_loopback_helper_accepts_real_hosts():
         "postgresql+asyncpg://u:p@10.0.4.12:5432/db",
     ):
         assert _points_at_loopback_or_is_invalid(good) is False, repr(good)
+
+
+# --- BUG-0239: Supabase storage key must be a secret, not publishable/anon ---
+
+def _jwt_with_role(role: str) -> str:
+    import base64
+    import json
+
+    def seg(obj):
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+
+    return f"{seg({'alg': 'HS256', 'typ': 'JWT'})}.{seg({'role': role, 'iss': 'supabase'})}.sig"
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["sb_publishable_" + "a" * 32, _jwt_with_role("anon")],
+    ids=["new-format-publishable", "legacy-anon-jwt"],
+)
+def test_public_supabase_key_is_rejected_in_production(settings, monkeypatch, key):
+    monkeypatch.setattr(settings, "SUPABASE_SERVICE_KEY", key)
+    with pytest.raises(RuntimeError, match="SUPABASE_SERVICE_KEY is a publishable/anon key") as exc:
+        main_module._validate_production_secrets()
+    assert key not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["sb_secret_" + "a" * 32, _jwt_with_role("service_role"), ""],
+    ids=["new-format-secret", "legacy-service-role-jwt", "unset"],
+)
+def test_secret_or_unset_supabase_key_passes(settings, monkeypatch, key):
+    monkeypatch.setattr(settings, "SUPABASE_SERVICE_KEY", key)
+    main_module._validate_production_secrets()
+
+
+def test_public_supabase_key_allowed_in_development(settings, monkeypatch):
+    settings.ENVIRONMENT = "development"
+    monkeypatch.setattr(settings, "SUPABASE_SERVICE_KEY", "sb_publishable_" + "a" * 32)
+    main_module._validate_production_secrets()

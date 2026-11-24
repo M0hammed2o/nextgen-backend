@@ -33,6 +33,32 @@ logger = logging.getLogger("nextgen")
 
 # ── Lifespan ─────────────────────────────────────────────────────────────────
 
+
+def _supabase_key_is_public(key: str) -> bool:
+    """True if `key` is a Supabase publishable or legacy anon key (BUG-0239).
+
+    New-format keys carry their type in the prefix (`sb_publishable_` vs
+    `sb_secret_`). Legacy keys are JWTs whose unverified payload names the
+    role (`anon` vs `service_role`). An empty key is not judged here.
+    """
+    import base64
+    import json
+
+    key = (key or "").strip()
+    if not key:
+        return False
+    if key.startswith("sb_publishable_"):
+        return True
+    parts = key.split(".")
+    if len(parts) == 3:
+        try:
+            payload = parts[1] + "=" * (-len(parts[1]) % 4)
+            role = json.loads(base64.urlsafe_b64decode(payload)).get("role")
+        except Exception:
+            return False
+        return role == "anon"
+    return False
+
 def _validate_production_secrets() -> None:
     """
     Crash immediately if placeholder secrets are present in a real deployment.
@@ -186,6 +212,18 @@ def _validate_production_secrets() -> None:
     for enabled, secret_value, secret_name, consequence in _webhook_secret_requirements:
         if enabled and _looks_like_placeholder(secret_value):
             errors.append(f"{secret_name} is not configured but its webhook is enabled — {consequence}")
+
+    # BUG-0239: Storage uploads authenticate with SUPABASE_SERVICE_KEY
+    # (routes_assets.py). A publishable/anon key there only "works" if the
+    # bucket allows anonymous writes, i.e. anyone could overwrite tenant
+    # assets. Refuse to boot rather than silently depend on that policy.
+    # The key value is never interpolated into the message.
+    if _supabase_key_is_public(getattr(settings, "SUPABASE_SERVICE_KEY", "")):
+        errors.append(
+            "SUPABASE_SERVICE_KEY is a publishable/anon key, not a secret "
+            "(service-role) key — uploads would depend on anonymous write "
+            "access to the storage bucket (value withheld)"
+        )
 
     if errors:
         msg = (
