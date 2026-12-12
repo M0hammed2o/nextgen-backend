@@ -18,14 +18,14 @@ class EmailLoginRequest(BaseModel):
 
 class PinLoginRequest(BaseModel):
     """Staff login with business_code + staff identity + PIN."""
-    business_code: str = Field(min_length=6, max_length=6, pattern=r"^[A-Z0-9]{6}$")
+    business_code: str = Field(min_length=6, max_length=6, pattern=r"^[A-Z0-9][A-Z0-9-]{4}[A-Z0-9]$")
     staff_id: uuid.UUID = Field(description="Selected staff member (from /auth/pin/staff)")
     pin: str = Field(min_length=4, max_length=8, pattern=r"^\d{4,8}$")
 
 
 class StaffDirectoryRequest(BaseModel):
     """Look up the staff name list for the PIN login screen."""
-    business_code: str = Field(min_length=6, max_length=6, pattern=r"^[A-Z0-9]{6}$")
+    business_code: str = Field(min_length=6, max_length=6, pattern=r"^[A-Z0-9][A-Z0-9-]{4}[A-Z0-9]$")
 
 
 class StaffDirectoryEntry(BaseModel):
