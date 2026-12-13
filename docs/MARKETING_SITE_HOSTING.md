@@ -16,6 +16,12 @@ Branch `feat/marketing-site-host`. **Not deployed. Off by default.**
 - Every other `Host` passes through untouched: `api.nextgenintelligence.co.za`, `nextgen-backend-l2zx.onrender.com` and Render health checks. API traffic pays one header comparison and nothing else.
 - If the build is missing or invalid (no `hosting.json`, or no Content-Security-Policy), the middleware logs an error and passes everything through. The API keeps working.
 
+## Isolation and limits
+
+- HSTS on the marketing host is forced to `max-age=63072000`, the value production sends today. It has no `includeSubDomains`, so it cannot change HTTPS policy for any other subdomain.
+- Each client IP is limited to 240 requests per minute on the marketing hosts only (`MARKETING_SITE_RATE_LIMIT_PER_MINUTE`, 0 turns it off). Over the limit, requests get 429 with `Retry-After: 60`. API hosts are never limited here.
+- The site never touches the database, Redis, Supabase, the workers or payments.
+
 ## Updating the website
 
 ```bash
