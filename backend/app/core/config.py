@@ -135,6 +135,11 @@ class Settings(BaseSettings):
     # REQUIRED — no default. See VALID_ENVIRONMENTS above for why.
     ENVIRONMENT: str
     API_V1_PREFIX: str = "/v1"
+    # Marketing website served from this process for these Host headers only (backend/app/marketing_site.py).
+    # Off by default. First host is canonical; the others 301 to it. The API is never reachable on them.
+    MARKETING_SITE_ENABLED: bool = False
+    MARKETING_SITE_HOSTS: str = "nextgenintelligence.co.za,www.nextgenintelligence.co.za"
+    MARKETING_SITE_ROOT: str = "/app/marketing_site/dist"
     ALLOWED_ORIGINS: str = "https://nextgenintelligence.co.za,https://app.nextgenintelligence.co.za,https://staff.nextgenintelligence.co.za,https://admin.nextgenintelligence.co.za,http://localhost:3000,http://localhost:3001,http://localhost:5173,http://localhost:5174,http://localhost:5175"
 
     # ── Database ─────────────────────────────────────────────────────────

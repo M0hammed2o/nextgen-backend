@@ -273,6 +273,13 @@ if settings.ENVIRONMENT == "development":
     _cors_kwargs["allow_origin_regex"] = r"http://localhost:\d+"
 app.add_middleware(CORSMiddleware, **_cors_kwargs)
 
+# Marketing website by Host header — added LAST so it is outermost and API traffic on other hosts
+# is untouched (backend/app/marketing_site.py). Off unless MARKETING_SITE_ENABLED=true.
+if settings.MARKETING_SITE_ENABLED:
+    from backend.app.marketing_site import MarketingSiteMiddleware
+
+    app.add_middleware(MarketingSiteMiddleware, root=settings.MARKETING_SITE_ROOT, hosts=settings.MARKETING_SITE_HOSTS)
+
 # ── Rate Limiting (slowapi — decorators live on the auth routes) ─────────────
 
 from slowapi import _rate_limit_exceeded_handler
