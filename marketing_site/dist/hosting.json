@@ -1,0 +1,40 @@
+{
+  "securityHeaders": [
+    {
+      "name": "X-Content-Type-Options",
+      "value": "nosniff"
+    },
+    {
+      "name": "Referrer-Policy",
+      "value": "strict-origin-when-cross-origin"
+    },
+    {
+      "name": "X-Frame-Options",
+      "value": "DENY"
+    },
+    {
+      "name": "Permissions-Policy",
+      "value": "camera=(), microphone=(), geolocation=(), interest-cohort=()"
+    },
+    {
+      "name": "Strict-Transport-Security",
+      "value": "max-age=31536000; includeSubDomains"
+    },
+    {
+      "name": "Content-Security-Policy",
+      "value": "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'; frame-src https://challenges.cloudflare.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+    }
+  ],
+  "redirects": {
+    "/industries": "/solutions",
+    "/innovation": "/research",
+    "/how-it-works": "/about#approach",
+    "/solutions/property-management": "/solutions/proplyst",
+    "/solutions/fleet-management": "/solutions/fleet-governance",
+    "/solutions/custom-software": "/services/custom-software-development"
+  },
+  "immutablePrefixes": [
+    "/assets/"
+  ],
+  "generatedAt": "2026-12-13T12:34:29.092Z"
+}

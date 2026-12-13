@@ -41,3 +41,7 @@ htmlcov/
 
 # Local staging-equivalent compose overlay (contains throwaway dev secrets, never commit)
 docker-compose.staging.yml
+
+# Marketing website build served by backend/app/marketing_site.py (docs/MARKETING_SITE_HOSTING.md)
+!marketing_site/dist/
+!marketing_site/dist/**

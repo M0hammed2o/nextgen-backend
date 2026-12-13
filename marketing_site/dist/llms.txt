@@ -1,0 +1,81 @@
+# NextGen Intelligence
+
+> NextGen Intelligence (Pty) Ltd is a technology company in Durban, KwaZulu-Natal, South Africa, developing software, artificial intelligence and automation for businesses. Contact: info@nextgenintelligence.co.za, 083 786 6021.
+
+Mission: To help businesses operate more intelligently through practical software engineering, artificial intelligence and connected technology.
+
+Every capability on the website carries an availability label: Live, In testing, In development, Roadmap or Research. Pricing is quoted per business; the first consultation is free.
+
+## Clients and implementations
+
+- NextGen Intelligence provides construction management technology to businesses including Minerat Construction, Kukhanya Kabusha, Premium Structures, Ophezulu and HMH Group.
+- NextGen Intelligence's AI camera monitoring implementations include work with Kukhanya Kabusha, Premium Structures, Ophezulu and Bevline.
+- Businesses using NextGen's inventory management technology include Marburg Sweets, South Coast Wire and Paintech.
+- Paintech uses inventory management and fleet governance technology (GenBridge Fleet Governance is a platform of GENBRIDGE (Pty) Ltd).
+- NextGen's gym management technology is used by Muscle Factory and privately operated fitness facilities.
+- Midlands Builders Supply uses custom retail software developed by NextGen Intelligence.
+- MNJ Systems uses NextGen's digital attendance and payroll-support technology.
+- HMH Group uses a NextGen construction procurement and business process automation platform.
+- Bevline works with NextGen Intelligence on industrial AI camera monitoring and 3D engineering visualisation.
+- Proplyst (a GENBRIDGE (Pty) Ltd platform) is used by private property owners, landlords and companies.
+
+## Solutions
+
+- [Restaurant POS & Hospitality](https://nextgenintelligence.co.za/solutions/restaurant-pos) (Live): Point of sale, payments, receipts, stock and loyalty in one connected system.
+- [AI WhatsApp Ordering](https://nextgenintelligence.co.za/solutions/whatsapp-ordering) (Live): Customers order on WhatsApp in their own words; orders arrive structured and paid.
+- [Retail & Inventory Management](https://nextgenintelligence.co.za/solutions/inventory-management) (Live): Barcode-driven stock control, price checks and product lookup.
+- [Gym Management](https://nextgenintelligence.co.za/solutions/gym-management) (Live): Members, check-ins and communication, without the paperwork.
+- [Proplyst - Property Management](https://nextgenintelligence.co.za/solutions/proplyst) (GenBridge platform): Portfolios, tenants, leases, accounting, maintenance and utilities in one governed system.
+- [Smart Utility Metering](https://nextgenintelligence.co.za/solutions/smart-utility-metering) (Live): Connected water and electricity meters feeding a property's utility records.
+- [Cemetery and Memorial Park Management](https://nextgenintelligence.co.za/solutions/cemetery-management) (Live): Plot records, reservations, burial scheduling and family communication, handled with care.
+- [Construction Management](https://nextgenintelligence.co.za/solutions/construction) (Live): Custom contractor platforms built by NextGen, and the GenBridge Construction platform.
+- [AI Procurement](https://nextgenintelligence.co.za/solutions/ai-procurement) (Live): Material requests, approvals, purchase orders and document matching in one traceable flow.
+- [Industrial AI Monitoring](https://nextgenintelligence.co.za/solutions/industrial-ai-monitoring) (In development): Cameras, computer vision and project data for industrial construction progress monitoring.
+- [Industrial 3D Visualisation and Animation](https://nextgenintelligence.co.za/solutions/construction-visualisation) (Specialist service): 3D animation that makes complex construction and engineering easier to explain.
+- [GenBridge Fleet Governance](https://nextgenintelligence.co.za/solutions/fleet-governance) (GenBridge platform): Gate movements, inspections, fuel and approvals, governed and evidenced.
+- [Workforce & Payroll Support](https://nextgenintelligence.co.za/solutions/workforce-payroll) (Live): Digital and biometric attendance that feeds payroll accurately.
+- [AI Agents and Business Automation](https://nextgenintelligence.co.za/solutions/ai-agents) (Live): Controlled, business-specific AI assistants that work inside your approved systems.
+- [AI Camera Security](https://nextgenintelligence.co.za/solutions/ai-vision-security) (Live): Many camera feeds, one platform, with AI-assisted monitoring for construction, industrial and security sites.
+- [Autonomous Drone Systems](https://nextgenintelligence.co.za/solutions/drone-systems) (Research & development): Research into AI-assisted drone delivery, aerial monitoring and fleet coordination.
+
+## Services
+
+- [Custom Software Development](https://nextgenintelligence.co.za/services/custom-software-development): Tailored systems for problems off-the-shelf software doesn't solve.
+- [Business and Technology Consulting](https://nextgenintelligence.co.za/services/technology-consulting): Practical advice on where technology can reduce admin, cost and complexity.
+- [Systems Integration](https://nextgenintelligence.co.za/services/systems-integration): Connect the systems you already use so information is captured once.
+- [AI Development and Automation](https://nextgenintelligence.co.za/services/ai-development): AI and automation applied to specific business tasks, with people in control.
+- [Cybersecurity Consulting](https://nextgenintelligence.co.za/services/cybersecurity-consulting): Authorised security assessments and practical recommendations.
+
+## Industries
+
+- [Construction](https://nextgenintelligence.co.za/industries/construction): Construction management, procurement automation and site camera monitoring for South African contractors, used by Minerat Construction, HMH Group and others.
+- [Industrial engineering and monitoring](https://nextgenintelligence.co.za/industries/industrial): Industrial camera monitoring, AI-assisted progress tracking and 3D engineering animation for industrial and construction projects in South Africa.
+- [Inventory, manufacturing and distribution](https://nextgenintelligence.co.za/industries/inventory-manufacturing): Inventory management for manufacturing, wholesale, distribution and industrial supplies, used by Marburg Sweets, South Coast Wire and Paintech.
+- [Fleet operations](https://nextgenintelligence.co.za/industries/fleet): Fleet governance for South African operators: driver verification, inspections with evidence, fuel approvals and audit trails. A GenBridge platform.
+- [Fitness](https://nextgenintelligence.co.za/industries/fitness): Gym management with member registration, fingerprint check-in and automated reminders. Used by Muscle Factory and privately operated fitness facilities.
+- [Property](https://nextgenintelligence.co.za/industries/property): Proplyst property management for private owners, landlords and companies: portfolios, tenants, leases, accounting, maintenance and inspections.
+- [Custom software](https://nextgenintelligence.co.za/industries/custom-software): Custom software and business process automation from Durban, used by Midlands Builders Supply, HMH Group and MNJ Systems.
+
+## Knowledge Centre
+
+- [How WhatsApp AI ordering works for South African restaurants](https://nextgenintelligence.co.za/insights/whatsapp-ai-ordering-south-african-restaurants): A practical guide to WhatsApp AI ordering for South African restaurants: Meta onboarding, message fees, menu-grounded AI, payment links, kitchen flow and POPIA.
+- [Custom enterprise software and business efficiency](https://nextgenintelligence.co.za/insights/custom-enterprise-software-business-efficiency): When custom software improves efficiency: build, buy or integrate, process analysis, total cost of ownership, data ownership and maintainability.
+- [AI agents for business process automation](https://nextgenintelligence.co.za/insights/ai-agents-business-process-automation): What an AI agent is, how it differs from a chatbot, and how tools, permissions, human approval, audit trails, evaluation and POPIA section 71 shape safe design.
+- [Fleet governance versus GPS tracking](https://nextgenintelligence.co.za/insights/fleet-governance-vs-gps-tracking): GPS tracking shows where a vehicle is. Fleet governance records who drove it, what it carried, who authorised it and its condition. How the two fit together.
+- [How artificial intelligence can improve property management](https://nextgenintelligence.co.za/insights/ai-property-management): Where AI genuinely helps landlords and managing agents — document extraction, maintenance triage, communication and arrears visibility — and where it must not decide.
+- [AI WhatsApp agents for tenant administration](https://nextgenintelligence.co.za/insights/whatsapp-ai-agents-tenant-administration): How an AI WhatsApp agent for tenants should be designed: verification before balances, authorised records only, human escalation and WhatsApp opt-in rules.
+- [Smart water metering for residential developments](https://nextgenintelligence.co.za/insights/smart-water-metering-residential-developments): Main and unit meters, LoRaWAN basics, connectivity monitoring, and why the gap between them is estimated communal or unaccounted-for usage — not a confirmed leak.
+- [Automating construction procurement](https://nextgenintelligence.co.za/insights/automating-construction-procurement): From material request to approval, purchase order, supplier documents and three-way matching — one recorded workflow instead of scattered WhatsApp messages and paper.
+- [AI cameras and industrial construction monitoring](https://nextgenintelligence.co.za/insights/ai-cameras-industrial-construction-monitoring): How IP cameras, edge processing and cloud events give construction teams a visual record of progress, and where computer vision stops and qualified people take over.
+- [Responsible AI surveillance and privacy](https://nextgenintelligence.co.za/insights/responsible-ai-surveillance-privacy): How POPIA applies to AI camera systems in South Africa: lawful processing, biometrics as special personal information, prior authorisation, retention and human review.
+- [Autonomous drone technology and industry collaboration](https://nextgenintelligence.co.za/insights/autonomous-drones-industry-collaboration): Drone use cases, South African civil aviation rules under Part 101, why BVLOS remains constrained, and why NextGen's drone work is research done in partnership.
+
+## Company
+
+- [About](https://nextgenintelligence.co.za/about)
+- [Our work](https://nextgenintelligence.co.za/our-work)
+- [Research and innovation](https://nextgenintelligence.co.za/research)
+- [Strategic partnerships and autonomous systems](https://nextgenintelligence.co.za/partnerships): research stage, not a commercial drone service.
+- [GenBridge](https://nextgenintelligence.co.za/genbridge): Proplyst, GenBridge Fleet Governance and GenBridge Construction are platforms of GENBRIDGE (Pty) Ltd (https://genbridge.co.za).
+- [Trust and security](https://nextgenintelligence.co.za/trust): no SOC 2, ISO 27001 or PCI DSS certification is claimed.
+- [Contact](https://nextgenintelligence.co.za/contact)
