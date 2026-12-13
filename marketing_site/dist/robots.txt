@@ -1,0 +1,30 @@
+# robots.txt — https://nextgenintelligence.co.za
+# Search crawlers may index all public marketing pages. Model-training crawlers are opted out by
+# default (owner decision pending — see docs/AI_DISCOVERABILITY.md). Staging builds replace this
+# file with "Disallow: /".
+
+# Search engines and AI search (ChatGPT search uses OAI-SearchBot)
+User-agent: OAI-SearchBot
+User-agent: ChatGPT-User
+User-agent: Googlebot
+User-agent: Bingbot
+User-agent: DuckDuckBot
+User-agent: Applebot
+Allow: /
+Disallow: /payment/
+Disallow: /api/
+
+# Generative-AI model training opt-outs (do not affect search inclusion)
+User-agent: GPTBot
+User-agent: Google-Extended
+User-agent: Applebot-Extended
+User-agent: CCBot
+Disallow: /
+
+# Everyone else
+User-agent: *
+Allow: /
+Disallow: /payment/
+Disallow: /api/
+
+Sitemap: https://nextgenintelligence.co.za/sitemap.xml

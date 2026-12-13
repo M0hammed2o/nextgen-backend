@@ -1,0 +1,6 @@
+import{D as t,j as e,L as a,S as s,p as r,B as n}from"./index-CwerGBcS.js";/**
+ * @license lucide-react v0.462.0 - ISC
+ *
+ * This source code is licensed under the ISC license.
+ * See the LICENSE file in the root directory of this source tree.
+ */const c=t("CircleX",[["circle",{cx:"12",cy:"12",r:"10",key:"1mglay"}],["path",{d:"m15 9-6 6",key:"1uzhvr"}],["path",{d:"m9 9 6 6",key:"z0biqf"}]]),l=()=>e.jsxs(a,{children:[e.jsx(s,{...r["/payment/cancelled"]}),e.jsx("section",{className:"section",children:e.jsx("div",{className:"container-site max-w-xl",children:e.jsxs("div",{className:"reveal text-center",children:[e.jsx(c,{className:"mx-auto mb-6 h-16 w-16 text-muted-foreground"}),e.jsx("h1",{className:"text-3xl font-semibold mb-3",children:"Payment Cancelled"}),e.jsx("p",{className:"text-muted-foreground mb-8",children:"Your payment was not completed. Your order hasn't been charged — go back to your WhatsApp chat with the restaurant to try again or choose another payment method."}),e.jsx("p",{className:"text-sm text-muted-foreground mb-8",children:"You can close this page now and return to your WhatsApp chat."}),e.jsx(n,{asChild:!0,children:e.jsx("a",{href:"/",children:"Visit NextGen Intelligence"})})]})})})]});export{l as default};
