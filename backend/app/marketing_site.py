@@ -22,6 +22,7 @@ import gzip
 import json
 import logging
 import mimetypes
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -33,6 +34,7 @@ ASGIApp = Callable[[dict, Callable[[], Awaitable[dict]], Callable[[dict], Awaita
 # Build metadata that must never be served.
 _HIDDEN = {"hosting.json", "_headers", "_redirects"}
 _COMPRESSIBLE = (".html", ".js", ".css", ".txt", ".xml", ".json", ".svg", ".webmanifest", ".map")
+HSTS = "max-age=63072000"
 _TYPES = {".webmanifest": "application/manifest+json", ".js": "text/javascript", ".mjs": "text/javascript"}
 
 
@@ -77,13 +79,21 @@ def load_site(root: Path) -> tuple[dict[str, _File], dict]:
 
 
 class MarketingSiteRouter:
-    def __init__(self, app: ASGIApp, *, root: Path, hosts: list[str], canonical_host: str) -> None:
+    def __init__(self, app: ASGIApp, *, root: Path, hosts: list[str], canonical_host: str, rate_limit: int = 240) -> None:
         self.app = app
         self.hosts = {h.strip().lower() for h in hosts if h.strip()}
         self.canonical = canonical_host.lower()
         self.files, manifest = load_site(root)
         self.redirects: dict[str, str] = dict(manifest.get("redirects", {}))
-        self.headers = [(h["name"].lower().encode(), h["value"].encode()) for h in manifest.get("securityHeaders", [])]
+        # HSTS is scoped to the marketing hostname only: never includeSubDomains/preload from here, so
+        # this router cannot change HTTPS policy for app./api./staff./admin. or Migadu-related names.
+        # Value matches what production (Vercel) sends today.
+        self.headers = [
+            (h["name"].lower().encode(), (HSTS if h["name"].lower() == "strict-transport-security" else h["value"]).encode())
+            for h in manifest.get("securityHeaders", [])
+        ]
+        self.rate_limit = rate_limit
+        self._hits: dict[str, list[float]] = {}  # ip -> [window_start, count]
         self.immutable = tuple(manifest.get("immutablePrefixes", ["/assets/"]))
         if not any(n == b"content-security-policy" for n, _ in self.headers):
             raise MarketingSiteError("hosting.json has no Content-Security-Policy")
@@ -93,7 +103,26 @@ class MarketingSiteRouter:
         if scope["type"] != "http" or self._host(scope) not in self.hosts:
             await self.app(scope, receive, send)
             return
+        if self._limited(scope):
+            await self._send(send, 429, b"Too many requests", "text/plain; charset=utf-8", scope["method"], extra=[(b"retry-after", b"60")])
+            return
         await self._serve(scope, send)
+
+    def _limited(self, scope: dict) -> bool:
+        """Per-IP fixed window (requests/minute) for the marketing hosts only, so a crawler burst
+        cannot monopolise the worker shared with POS traffic. 0 disables. In-memory, per process."""
+        if not self.rate_limit:
+            return False
+        ip = (scope.get("client") or ("?", 0))[0]
+        now = time.monotonic()
+        if len(self._hits) > 10000:  # bound memory under address-spray
+            self._hits = {k: v for k, v in self._hits.items() if now - v[0] < 60}
+        w = self._hits.get(ip)
+        if w is None or now - w[0] >= 60:
+            self._hits[ip] = [now, 1]
+            return False
+        w[1] += 1
+        return w[1] > self.rate_limit
 
     @staticmethod
     def _host(scope: dict) -> str:
@@ -165,10 +194,10 @@ class MarketingSiteMiddleware:
     every request through unchanged.
     """
 
-    def __init__(self, app: ASGIApp, *, root: str, hosts: str) -> None:
+    def __init__(self, app: ASGIApp, *, root: str, hosts: str, rate_limit: int = 240) -> None:
         host_list = [h.strip() for h in hosts.split(",") if h.strip()]
         try:
-            self.handler: ASGIApp = MarketingSiteRouter(app, root=Path(root), hosts=host_list, canonical_host=host_list[0])
+            self.handler: ASGIApp = MarketingSiteRouter(app, root=Path(root), hosts=host_list, canonical_host=host_list[0], rate_limit=rate_limit)
         except (MarketingSiteError, OSError, ValueError, KeyError, IndexError) as exc:
             logger.error("marketing site NOT mounted (API unaffected): %s", exc)
             self.handler = app

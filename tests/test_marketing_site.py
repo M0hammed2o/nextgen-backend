@@ -34,7 +34,7 @@ def make_dist(root: Path) -> Path:
     (root / "hosting.json").write_text(
         json.dumps(
             {
-                "securityHeaders": [{"name": "Content-Security-Policy", "value": CSP}, {"name": "X-Frame-Options", "value": "DENY"}],
+                "securityHeaders": [{"name": "Content-Security-Policy", "value": CSP}, {"name": "X-Frame-Options", "value": "DENY"}, {"name": "Strict-Transport-Security", "value": "max-age=31536000; includeSubDomains"}],
                 "redirects": {"/industries": "/solutions", "/how-it-works": "/about#approach"},
                 "immutablePrefixes": ["/assets/"],
             }
@@ -44,7 +44,7 @@ def make_dist(root: Path) -> Path:
     return root
 
 
-def make_client(root: Path) -> TestClient:
+def make_client(root: Path, rate_limit: int = 240) -> TestClient:
     api = FastAPI()
 
     @api.get("/health")
@@ -59,7 +59,7 @@ def make_client(root: Path) -> TestClient:
     async def webhook():
         return {"received": True}
 
-    api.add_middleware(MarketingSiteMiddleware, root=str(root), hosts=HOSTS)
+    api.add_middleware(MarketingSiteMiddleware, root=str(root), hosts=HOSTS, rate_limit=rate_limit)
     return TestClient(api, base_url="https://nextgenintelligence.co.za", follow_redirects=False)
 
 
@@ -168,3 +168,17 @@ def test_real_build_serves_policies_tag_and_routes():
         assert c.get(path, headers=SITE).status_code == 200, path
     assert c.get("/solutions/property-management", headers=SITE).status_code == 301
     assert "https://app.nextgenintelligence.co.za" in index
+
+
+def test_hsts_scoped_to_marketing_host_only(client):
+    hsts = client.get("/about", headers=SITE).headers["strict-transport-security"]
+    assert hsts == "max-age=63072000"  # no includeSubDomains/preload: other subdomains unaffected
+    assert "strict-transport-security" not in client.get("/health", headers=API).headers
+
+
+def test_crawler_limit_applies_to_marketing_host_only(tmp_path):
+    c = make_client(make_dist(tmp_path / "dist"), rate_limit=5)
+    codes = [c.get("/about", headers=SITE).status_code for _ in range(7)]
+    assert codes[:5] == [200] * 5 and codes[5:] == [429, 429]
+    assert c.get("/about", headers=SITE).headers["retry-after"] == "60"
+    assert all(c.get("/health", headers=API).status_code == 200 for _ in range(20))  # API never limited here

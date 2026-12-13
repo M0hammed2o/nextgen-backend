@@ -140,6 +140,7 @@ class Settings(BaseSettings):
     MARKETING_SITE_ENABLED: bool = False
     MARKETING_SITE_HOSTS: str = "nextgenintelligence.co.za,www.nextgenintelligence.co.za"
     MARKETING_SITE_ROOT: str = "/app/marketing_site/dist"
+    MARKETING_SITE_RATE_LIMIT_PER_MINUTE: int = 240  # per client IP, marketing hosts only; 0 = off
     ALLOWED_ORIGINS: str = "https://nextgenintelligence.co.za,https://app.nextgenintelligence.co.za,https://staff.nextgenintelligence.co.za,https://admin.nextgenintelligence.co.za,http://localhost:3000,http://localhost:3001,http://localhost:5173,http://localhost:5174,http://localhost:5175"
 
     # ── Database ─────────────────────────────────────────────────────────

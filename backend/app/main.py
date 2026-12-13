@@ -278,7 +278,11 @@ app.add_middleware(CORSMiddleware, **_cors_kwargs)
 if settings.MARKETING_SITE_ENABLED:
     from backend.app.marketing_site import MarketingSiteMiddleware
 
-    app.add_middleware(MarketingSiteMiddleware, root=settings.MARKETING_SITE_ROOT, hosts=settings.MARKETING_SITE_HOSTS)
+    app.add_middleware(
+        MarketingSiteMiddleware,
+        root=settings.MARKETING_SITE_ROOT, hosts=settings.MARKETING_SITE_HOSTS,
+        rate_limit=settings.MARKETING_SITE_RATE_LIMIT_PER_MINUTE,
+    )
 
 # ── Rate Limiting (slowapi — decorators live on the auth routes) ─────────────
 
