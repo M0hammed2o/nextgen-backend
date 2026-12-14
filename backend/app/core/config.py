@@ -141,6 +141,23 @@ class Settings(BaseSettings):
     MARKETING_SITE_HOSTS: str = "nextgenintelligence.co.za,www.nextgenintelligence.co.za"
     MARKETING_SITE_ROOT: str = "/app/marketing_site/dist"
     MARKETING_SITE_RATE_LIMIT_PER_MINUTE: int = 240  # per client IP, marketing hosts only; 0 = off
+
+    # ── Website contact form (backend/app/marketing/) ─────────────────────
+    # POST https://nextgenintelligence.co.za/api/contact is forwarded by the marketing router to
+    # /v1/marketing/contact. Off by default: returns 503 not_configured.
+    MARKETING_CONTACT_ENABLED: bool = False
+    MARKETING_CONTACT_ALLOWED_ORIGINS: str = "https://nextgenintelligence.co.za,https://www.nextgenintelligence.co.za"
+    MARKETING_CONTACT_RATE_LIMIT: str = "5/minute;20/day"
+    MARKETING_CONTACT_NOTIFY_TO: str = "info@nextgenintelligence.co.za"
+    TURNSTILE_SECRET_KEY: str = ""  # optional Cloudflare Turnstile; when set, a valid token is required
+
+    # Mia outbound mail (Migadu SMTP). Blank username/password = emails stay queued (pending), never lost.
+    MIA_SMTP_HOST: str = "smtp.migadu.com"
+    MIA_SMTP_PORT: int = 465
+    MIA_SMTP_USERNAME: str = ""
+    MIA_SMTP_PASSWORD: str = ""
+    MIA_FROM_ADDRESS: str = "mia@nextgenintelligence.co.za"
+    MIA_FROM_NAME: str = "Mia, NextGen Intelligence AI assistant"
     ALLOWED_ORIGINS: str = "https://nextgenintelligence.co.za,https://app.nextgenintelligence.co.za,https://staff.nextgenintelligence.co.za,https://admin.nextgenintelligence.co.za,http://localhost:3000,http://localhost:3001,http://localhost:5173,http://localhost:5174,http://localhost:5175"
 
     # ── Database ─────────────────────────────────────────────────────────

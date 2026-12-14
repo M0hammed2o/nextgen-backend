@@ -282,6 +282,7 @@ if settings.MARKETING_SITE_ENABLED:
         MarketingSiteMiddleware,
         root=settings.MARKETING_SITE_ROOT, hosts=settings.MARKETING_SITE_HOSTS,
         rate_limit=settings.MARKETING_SITE_RATE_LIMIT_PER_MINUTE,
+        contact_path=f"{settings.API_V1_PREFIX}/marketing/contact",
     )
 
 # ── Rate Limiting (slowapi — decorators live on the auth routes) ─────────────
@@ -331,6 +332,7 @@ from backend.app.api.v1.routes_push import router as push_router
 from backend.app.api.v1.routes_whatsapp_connect import router as whatsapp_connect_router
 from backend.app.realtime.sse import router as sse_router
 from backend.app.billing.stripe_webhooks import router as billing_router
+from backend.app.api.v1.routes_marketing_contact import router as marketing_contact_router
 
 PREFIX = settings.API_V1_PREFIX
 
@@ -385,6 +387,7 @@ app.include_router(push_router, prefix=PREFIX)
 app.include_router(whatsapp_connect_router, prefix=PREFIX)
 app.include_router(sse_router, prefix=PREFIX)
 app.include_router(billing_router, prefix=PREFIX)
+app.include_router(marketing_contact_router, prefix=PREFIX)
 
 
 # ── Health / Readiness ───────────────────────────────────────────────────────

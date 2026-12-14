@@ -696,6 +696,27 @@ async def check_whatsapp_usage_alerts(ctx: dict) -> None:
 _settings = get_settings()
 
 
+async def send_due_marketing_enquiry_emails(ctx) -> None:
+    """Website contact form: customer acknowledgements + founder notifications (marketing/mailer.py).
+
+    No-op (no DB query) unless MARKETING_CONTACT_ENABLED and Mia SMTP credentials are set, so it
+    costs nothing for POS/WhatsApp work when off. Small batches, short SMTP timeouts.
+    """
+    from backend.app.core.config import get_settings
+    from backend.app.marketing.mailer import send_due, smtp_configured
+
+    settings = get_settings()
+    if not settings.MARKETING_CONTACT_ENABLED or not smtp_configured(settings):
+        return
+    from backend.app.db.session import async_session_factory
+
+    try:
+        async with async_session_factory() as db:
+            await send_due(db, settings)
+    except Exception:
+        logger.exception("marketing enquiry email sweep failed")
+
+
 class WorkerSettings:
     """
     ARQ worker configuration.
@@ -720,6 +741,8 @@ class WorkerSettings:
     max_tries = 3
 
     cron_jobs = [
+        # Website contact form emails — every minute (no-op unless enabled + SMTP configured).
+        cron(send_due_marketing_enquiry_emails, second=15, run_at_startup=False),
         # Deliver pending outbox messages — every 5 seconds.
         cron(
             run_outbox_batch,
