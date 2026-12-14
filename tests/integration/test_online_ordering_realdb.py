@@ -533,3 +533,60 @@ class TestRateLimit:
         finally:
             limiter.enabled = False
             limiter.reset()
+
+
+class TestTenantLimitBug0292:
+    """BUG-0292: a few IPs must not be able to exhaust a real store's order budget."""
+
+    async def _client_from(self, ip):
+        transport = httpx.ASGITransport(app=app, client=(ip, 40000))
+        return httpx.AsyncClient(transport=transport, base_url="http://test")
+
+    async def test_bogus_slug_and_honeypot_floods_do_not_consume_store_budget(self, db, client, shop, monkeypatch):
+        from backend.app.api.v1 import routes_online_ordering as ro
+        monkeypatch.setattr(ro, "ORDER_TENANT_LIMIT", "3/minute")
+        limiter.reset()
+        limiter.enabled = True
+        try:
+            for n in range(6):  # 6 attacker IPs, each under the per-IP cap
+                async with await self._client_from(f"10.9.0.{n + 1}") as c:
+                    for _ in range(3):
+                        await c.post("/v1/online/no-such-store-zz/orders", json=_order_body(shop))
+                        await c.post(f"/v1/online/{shop['biz'].slug}/orders", json=_order_body(shop, website="x"))
+            async with await self._client_from("10.9.1.1") as real:
+                r = await real.post(f"/v1/online/{shop['biz'].slug}/orders", json=_order_body(shop))
+            assert r.status_code == 201, r.text
+        finally:
+            limiter.enabled = False
+            limiter.reset()
+
+    async def test_store_ceiling_still_applies_across_ips(self, db, client, shop, monkeypatch):
+        from backend.app.api.v1 import routes_online_ordering as ro
+        monkeypatch.setattr(ro, "ORDER_TENANT_LIMIT", "3/minute")
+        limiter.reset()
+        limiter.enabled = True
+        try:
+            codes = []
+            for n in range(5):
+                async with await self._client_from(f"10.9.2.{n + 1}") as c:
+                    codes.append((await c.post(f"/v1/online/{shop['biz'].slug}/orders", json=_order_body(shop))).status_code)
+            assert codes[:3] == [201] * 3 and codes[3:] == [429, 429]
+            assert await _count_orders(db, shop["biz"]) == 3
+        finally:
+            limiter.enabled = False
+            limiter.reset()
+
+    async def test_replay_not_charged(self, db, client, shop, monkeypatch):
+        from backend.app.api.v1 import routes_online_ordering as ro
+        monkeypatch.setattr(ro, "ORDER_TENANT_LIMIT", "1/minute")
+        limiter.reset()
+        limiter.enabled = True
+        try:
+            body = _order_body(shop)
+            async with await self._client_from("10.9.3.1") as c:
+                assert (await c.post(f"/v1/online/{shop['biz'].slug}/orders", json=body)).status_code == 201
+                r = await c.post(f"/v1/online/{shop['biz'].slug}/orders", json=body)
+            assert r.status_code == 201 and r.json()["replayed"] is True
+        finally:
+            limiter.enabled = False
+            limiter.reset()

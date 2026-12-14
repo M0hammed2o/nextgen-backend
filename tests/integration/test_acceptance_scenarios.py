@@ -659,10 +659,22 @@ async def test_20_concurrent_messages_for_the_same_customer_never_lose_or_duplic
         # message that falls through to the LLM here would hit a real
         # APIConnectionError, which is an environment limitation, not what
         # this concurrency test is checking.
-        await asyncio.gather(
-            h.send("add chips please"),
-            h.send("add a buddy 440ml please"),
-        )
+        # Each h.send() patches the module-level sender inside its own coroutine; run
+        # concurrently, those patches exit out of order and one restores the other's
+        # stub as the "original", so the second send reached the real Meta sender
+        # (blocked by the test network guard). One outer patch, entered before the
+        # race, saves the REAL senders and restores them afterwards (same fix as
+        # release/souk-2026).
+        from backend.app.bot import whatsapp_sender as _ws
+        _real_text, _real_image = _ws.send_text_message, _ws.send_image_message
+        with patch("backend.app.bot.pipeline.whatsapp_sender.send_text_message", new=AsyncMock(return_value="wamid.SENT")), \
+                patch("backend.app.bot.pipeline.whatsapp_sender.send_image_message", new=AsyncMock(return_value=None)):
+            await asyncio.gather(
+                h.send("add chips please"),
+                h.send("add a buddy 440ml please"),
+            )
+        assert _ws.send_text_message is _real_text and _ws.send_image_message is _real_image, \
+            "the concurrent sends leaked a patched WhatsApp sender into later tests"
         cart = await h.cart()
         names = {i["name"]: i["quantity"] for i in cart}
         assert names.get("Chips") == 1, f"concurrent delivery must never lose an item, got: {cart}"

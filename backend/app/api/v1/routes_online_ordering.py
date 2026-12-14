@@ -66,7 +66,14 @@ manager_router = APIRouter(prefix="/business/online-ordering", tags=["online-ord
 # ceiling on order submission so one storefront cannot be flooded from many IPs.
 MENU_IP_LIMIT = "120/minute"
 ORDER_IP_LIMIT = "10/minute"
-ORDER_TENANT_LIMIT = "60/minute"
+# BUG-0292: the per-store ceiling is NOT a slowapi decorator any more. As a
+# decorator it was keyed by the raw slug and charged before the store was
+# looked up, so ~6 IPs at the per-IP cap could exhaust a real store's 60/min
+# and every random slug created a Redis key. It is now charged inside the
+# handler, only for an existing, enabled store, only for a request that passed
+# the honeypot and is not an idempotent replay, and it is much higher (the
+# per-IP cap above remains the main brake).
+ORDER_TENANT_LIMIT = "600/minute"
 TRACK_IP_LIMIT = "120/minute"
 
 PAYMENT_METHODS = ("CASH", "CARD")
@@ -106,8 +113,14 @@ def _clean(v: str | None) -> str | None:
     return _CTRL.sub("", v).strip() or None
 
 
-def _slug_key(request: Request) -> str:
-    return "tenant:" + str(request.path_params.get("slug", ""))[:64]
+def _charge_tenant_limit(business_id: uuid.UUID) -> None:
+    """Per-store ceiling on new online orders (BUG-0292). No-op when the limiter
+    is disabled (tests/dev), same switch as every other limit."""
+    if not limiter.enabled:
+        return
+    from limits import parse
+    if not limiter.limiter.hit(parse(ORDER_TENANT_LIMIT), "online_order_tenant", str(business_id)):
+        raise AppError("STORE_BUSY", "This store is receiving a lot of orders. Please try again in a minute.", 429)
 
 
 # ── Schemas ──────────────────────────────────────────────────────────────────
@@ -515,7 +528,6 @@ async def storefront_menu(slug: str, request: Request, db: AsyncSession = Depend
 
 @public_router.post("/{slug}/orders", response_model=OrderOut, status_code=201)
 @limiter.shared_limit(ORDER_IP_LIMIT, scope="online_order_ip")
-@limiter.shared_limit(ORDER_TENANT_LIMIT, scope="online_order_tenant", key_func=_slug_key)
 async def submit_order(slug: str, request: Request, body: OrderIn, db: AsyncSession = Depends(get_db)):
     business = await _storefront_business(db, slug)
     business_id = business.id
@@ -527,6 +539,7 @@ async def submit_order(slug: str, request: Request, body: OrderIn, db: AsyncSess
     if replayed is not None:
         return replayed
 
+    _charge_tenant_limit(business_id)
     status = _status(business)
     if not status.accepting_orders:
         raise AppError("STORE_NOT_ACCEPTING_ORDERS", "This store is not taking online orders right now", 409,

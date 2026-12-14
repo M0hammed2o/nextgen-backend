@@ -213,9 +213,8 @@ _EXPECTED_FIXED_SCOPE_ROUTES: dict[str, str] = {
     # the identical BUG-0077 rationale applied pre-emptively.
     "backend.app.api.v1.routes_delivery_webhook.delivery_webhook": "delivery_webhook",
     # 2026-12-14, public online ordering: {slug} and {token} are path
-    # parameters, same BUG-0077 shape. submit_order carries two limits (per
-    # IP "online_order_ip" and per tenant "online_order_tenant", keyed by
-    # slug); the comprehension below keeps the last one registered.
+    # parameters, same BUG-0077 shape. (The per-store ceiling is charged inside
+    # submit_order after the store lookup, BUG-0292, so it is not listed here.)
     "backend.app.api.v1.routes_online_ordering.storefront_menu": "online_menu",
     "backend.app.api.v1.routes_online_ordering.submit_order": "online_order_ip",
     "backend.app.api.v1.routes_online_ordering.track_order": "online_track",
