@@ -46,7 +46,7 @@ Public (no auth, CORS must allow the storefront origin):
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/v1/online/{slug}/menu` | Name, logo, brand colours, status (OPEN/PAUSED/CLOSED), prep minutes, payment methods, VAT-exclusive rate, active categories, active items (with enabled option groups/options only) and their active add-ons. 404 `STOREFRONT_NOT_FOUND` for unknown **and** switched-off slugs (same answer). 120/min per IP. |
-| POST | `/v1/online/{slug}/orders` | Body: `idempotency_key`, `customer_name`, optional `customer_phone`, `payment_method` (CASH/CARD), `items[]` (`menu_item_id`, `quantity`, `selected_option_ids`, `add_on_ids`, `special_instructions`), optional `special_instructions`, optional `expected_total_cents`, honeypot `website`. Any price/total/business_id field sent is ignored. 201 with order number + tracking token; same key + same body replays (`replayed: true`); same key + different body 409 `IDEMPOTENCY_KEY_REUSED`; total differs from `expected_total_cents` 409 `PRICE_CHANGED` (nothing written); paused/closed 409 `STORE_NOT_ACCEPTING_ORDERS`; inactive item/add-on/option or missing required option 422. 10/min per IP and 60/min per tenant. |
+| POST | `/v1/online/{slug}/orders` | Body: `idempotency_key`, `customer_name`, optional `customer_phone`, `payment_method` (CASH/CARD), `items[]` (`menu_item_id`, `quantity`, `selected_option_ids`, `add_on_ids`, `special_instructions`), optional `special_instructions`, optional `expected_total_cents`, honeypot `website`. Any price/total/business_id field sent is ignored. 201 with order number + tracking token; same key + same body replays (`replayed: true`); same key + different body 409 `IDEMPOTENCY_KEY_REUSED`; total differs from `expected_total_cents` 409 `PRICE_CHANGED` (nothing written); paused/closed 409 `STORE_NOT_ACCEPTING_ORDERS`; inactive item/add-on/option or missing required option 422. 10/min per IP and 600/min per store (charged only for real, accepting stores). |
 | GET | `/v1/online/track/{token}` | Order number, status + label, payment status + label (separate), first name only, items, totals, ETA. `Cache-Control: private, no-store`, `Referrer-Policy: no-referrer`. 120/min per IP. |
 
 Manager (JWT, OWNER/MANAGER, `business_id` from the token only):
@@ -103,7 +103,7 @@ file's `down_revision` to the release head before deploying (the migration touch
 - The storefront sends `credentials: "omit"` and never holds a JWT.
 - The tracking token is redacted from access logs by the same path pattern as the receipt token (BUG-0076 pattern, `core/middleware.py`).
 - Free text (name, notes) has control, zero-width and bidi-override characters stripped; option selections are capped (20 entries, 64 chars).
-- Known limit (Low/Medium, from the 2026-12-14 security review): the 60/min per-store limit is keyed by slug before the store is looked up, so ~6 IPs could exhaust one store's budget at peak. Mitigation to build before scale: charge the per-store limit only for valid, accepting stores, or raise it and alert.
+- Per-store ceiling (BUG-0292, fixed): 600 new orders/min per store, charged only after the store is found, the honeypot passed and the request is not a replay; plus 10/min per IP.
 
 ## 6. POPIA notes
 
@@ -151,7 +151,7 @@ at real traffic (settle by checking the host's usage page after launch).
 
 ## 10. Before production
 
-Privacy notice + terms line on checkout; owner review of copy; real-device test on a slow network; decide
+Owner review of the checkout privacy notice (added) and copy; owner review of copy; real-device test on a slow network; decide
 whether managers or only super admins may switch the module on (built: owner/manager, per the requirement);
 re-chain the migration if the release ships first.
 
@@ -160,3 +160,5 @@ re-chain the migration if the release ships first.
 Demo kit: `C:\Users\junsm\Downloads\NextGen-Client-AiCHA\online_ordering_demo\` (`scripts/demo.py up|stop`,
 `scripts/journey.js`, `scripts/qr_export.py`). Tests: `tests/integration/test_online_ordering_realdb.py`
 (31 real-Postgres tests over HTTP), plus the storefront's `npx vitest run`.
+
+Deployment package: docs/ONLINE_ORDERING_DEPLOYMENT.md.
