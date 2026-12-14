@@ -386,12 +386,15 @@ class TestWorkerSettings:
         check_whatsapp_usage_alerts (monitoring/reporting only — reads
         orders/businesses, writes only its own new usage_alerts table,
         never touches the bot pipeline) — cron jobs must be registered.
-        Count was 6, then 7, then 8, now 9; bumped deliberately each time,
+        And (2026-12-14, website contact form) send_due_marketing_enquiry_emails
+        (no-op unless MARKETING_CONTACT_ENABLED and Mia SMTP are configured).
+        Count was 6, then 7, then 8, then 9, now 10; bumped deliberately each time,
         not a weakened assertion (this test still enumerates every job by
         name below).
         """
-        assert len(WorkerSettings.cron_jobs) == 9
+        assert len(WorkerSettings.cron_jobs) == 10
         names = {c.name for c in WorkerSettings.cron_jobs}
+        assert "cron:send_due_marketing_enquiry_emails" in names
         assert "cron:run_outbox_batch" in names
         assert "cron:cancel_stale_delivery_fee_orders" in names
         assert "cron:cancel_unpaid_orders" in names

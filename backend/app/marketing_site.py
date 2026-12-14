@@ -79,8 +79,10 @@ def load_site(root: Path) -> tuple[dict[str, _File], dict]:
 
 
 class MarketingSiteRouter:
-    def __init__(self, app: ASGIApp, *, root: Path, hosts: list[str], canonical_host: str, rate_limit: int = 240) -> None:
+    def __init__(self, app: ASGIApp, *, root: Path, hosts: list[str], canonical_host: str, rate_limit: int = 240, contact_path: str = "") -> None:
         self.app = app
+        # The ONLY API route reachable on the marketing hosts: POST /api/contact -> contact_path.
+        self.contact_path = contact_path
         self.hosts = {h.strip().lower() for h in hosts if h.strip()}
         self.canonical = canonical_host.lower()
         self.files, manifest = load_site(root)
@@ -105,6 +107,16 @@ class MarketingSiteRouter:
             return
         if self._limited(scope):
             await self._send(send, 429, b"Too many requests", "text/plain; charset=utf-8", scope["method"], extra=[(b"retry-after", b"60")])
+            return
+        if self.contact_path and scope.get("path") == "/api/contact":
+            if scope["method"] != "POST":
+                await self._send(send, 405, b"Method not allowed", "text/plain; charset=utf-8", scope["method"], extra=[(b"allow", b"POST")])
+                return
+            if self._host(scope) != self.canonical:
+                await self._send(send, 421, b"Misdirected request", "text/plain; charset=utf-8", "POST")
+                return
+            inner = dict(scope, path=self.contact_path, raw_path=self.contact_path.encode())
+            await self.app(inner, receive, send)
             return
         await self._serve(scope, send)
 
@@ -194,10 +206,10 @@ class MarketingSiteMiddleware:
     every request through unchanged.
     """
 
-    def __init__(self, app: ASGIApp, *, root: str, hosts: str, rate_limit: int = 240) -> None:
+    def __init__(self, app: ASGIApp, *, root: str, hosts: str, rate_limit: int = 240, contact_path: str = "") -> None:
         host_list = [h.strip() for h in hosts.split(",") if h.strip()]
         try:
-            self.handler: ASGIApp = MarketingSiteRouter(app, root=Path(root), hosts=host_list, canonical_host=host_list[0], rate_limit=rate_limit)
+            self.handler: ASGIApp = MarketingSiteRouter(app, root=Path(root), hosts=host_list, canonical_host=host_list[0], rate_limit=rate_limit, contact_path=contact_path)
         except (MarketingSiteError, OSError, ValueError, KeyError, IndexError) as exc:
             logger.error("marketing site NOT mounted (API unaffected): %s", exc)
             self.handler = app
