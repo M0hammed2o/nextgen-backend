@@ -91,6 +91,16 @@ def _validate_production_secrets() -> None:
                 f"this message — {_var_name} carries credentials.)"
             )
 
+    # Mia (internal AI sales assistant): only when it is switched on, so every other deployment still boots. Without these keys
+    # personal data would be stored unencrypted (crypto falls back to plaintext) and the lookup hashes would have no key.
+    if getattr(backend_settings, "SALES_ASSISTANT_ENABLED", False):
+        if not (backend_settings.CREDENTIALS_ENCRYPTION_KEY or "").strip():
+            errors.append("SALES_ASSISTANT_ENABLED is true but CREDENTIALS_ENCRYPTION_KEY is not set — prospect personal data "
+                          "would be stored unencrypted")
+        if len((backend_settings.SALES_LOOKUP_HMAC_KEY or "").strip()) < 32:
+            errors.append("SALES_ASSISTANT_ENABLED is true but SALES_LOOKUP_HMAC_KEY is missing or shorter than 32 characters — "
+                          "suppression and de-duplication hashes would have no key")
+
     if errors:
         msg = (
             f"FATAL: Admin API {backend_settings.ENVIRONMENT} deployment with unconfigured secrets:\n"
@@ -152,6 +162,7 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 # ── Routers ──────────────────────────────────────────────────────────────────
 from admin_api.app.api.v1.routes_admin_users import router as admin_admin_users_router
 from admin_api.app.api.v1.routes_ai_emails import router as admin_ai_emails_router
+from admin_api.app.api.v1.routes_sales_assistant import router as admin_sales_assistant_router
 from admin_api.app.api.v1.routes_auth import router as admin_auth_router
 from admin_api.app.api.v1.routes_businesses import router as admin_biz_router
 from admin_api.app.api.v1.routes_commercial import router as admin_commercial_router
@@ -164,6 +175,7 @@ app.include_router(admin_biz_router, prefix=PREFIX)
 app.include_router(admin_commercial_router, prefix=PREFIX)
 app.include_router(admin_usage_router, prefix=PREFIX)
 app.include_router(admin_ai_emails_router, prefix=PREFIX)
+app.include_router(admin_sales_assistant_router, prefix=PREFIX)
 app.include_router(admin_admin_users_router, prefix=PREFIX)
 
 

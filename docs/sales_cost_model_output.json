@@ -1,0 +1,64 @@
+{
+  "fx": 17.0,
+  "funnel": {
+    "no_answer_or_busy": 0.35,
+    "voicemail": 0.2,
+    "conversation": 0.45,
+    "of_conversations_interested": 0.35,
+    "of_conversations_demo_confirmed": 0.15
+  },
+  "shapes": {
+    "conversation": {
+      "ring_seconds": 8,
+      "connected_seconds": 77,
+      "prospect_speech_seconds": 0.0,
+      "tts_chars": 891,
+      "llm_input_tokens": 4265,
+      "llm_output_tokens": 284,
+      "is_mobile": true,
+      "answered": true,
+      "recorded": false
+    },
+    "demo": {
+      "ring_seconds": 8,
+      "connected_seconds": 128,
+      "prospect_speech_seconds": 0.0,
+      "tts_chars": 1503,
+      "llm_input_tokens": 7650,
+      "llm_output_tokens": 510,
+      "is_mobile": true,
+      "answered": true,
+      "recorded": false
+    }
+  },
+  "profiles": {
+    "twilio_deepgram_azure_mini": {
+      "per_conversation_minute_cents": 113,
+      "per_attempt_cents": 122.6,
+      "per_conversation_cents": 272.3,
+      "per_interested_cents": 778.1,
+      "per_confirmed_demo_cents": 1815.6
+    },
+    "twilio_azure_en_za_mini": {
+      "per_conversation_minute_cents": 134,
+      "per_attempt_cents": 135.2,
+      "per_conversation_cents": 300.6,
+      "per_interested_cents": 858.7,
+      "per_confirmed_demo_cents": 2003.7
+    },
+    "sa_sip_deepgram_azure_mini": {
+      "per_conversation_minute_cents": 73,
+      "per_attempt_cents": 48.7,
+      "per_conversation_cents": 108.1,
+      "per_interested_cents": 308.9,
+      "per_confirmed_demo_cents": 720.7
+    },
+    "twilio_bundled_voice_agent": {
+      "per_conversation_minute_cents": 229,
+      "per_attempt_cents": 192.0,
+      "per_conversation_cents": 426.6,
+      "per_interested_cents": 1218.7,
+      "per_confirmed_demo_cents": 2843.7
+    }
+  }
+}

@@ -19,8 +19,8 @@ This is the single running record for the Mia programme. Update it at the end of
 | # | Phase | Status | Branch / commits | Tests |
 |---|---|---|---|---|
 | 1 | Production website regression | **Done** (above) | – | live checks above |
-| 2 | Contact form | **Built, not deployed** | backend `feat/mia-contact`; website `fa34258`, `90d4019` | backend unit 22, router 14, real-DB 6, full suite (see PR); website 133/133; browser E2E against a backend container: pass |
-| 3 | Existing Mia branch integration | **Blocked by design**, port required | `feat/sales-assistant-staging` `139e433` | 98 unit, 134 real-DB (on that branch) |
+| 2 | Contact form | **Built, release-prepped, not deployed** (PR #13) | backend `feat/mia-contact` `1c423da`; website `90d4019` (form) + `legal/privacy-2.1` `fbc3a57` (draft policy) | full suite 3854/0/90; contact unit 22 + isolation 2 + router 14; real-DB 10 (incl. concurrency + RLS); website 133/133; browser E2E pass |
+| 3 | Existing Mia branch integration | **Ported (backend), not deployed** | backend `feat/mia-port` (stacked on `feat/mia-contact`) | Mia unit 330 pass; Mia real-DB 141 pass / 4 fail (pre-existing date-bound, identical on 139e433) / 3 skipped (RC-only AI-email integration) |
 | 4–8 | Email agent, AI replies, consultations, lead research, campaigns | Not started | – | – |
 | 9 | Dashboard | Not started (UI exists on admin `feat/sales-assistant-ui` `0ba8155`, simulation only) | – | – |
 | 10 | Voice | Not started (Mia's voice/telephony modules are mocks) | – | – |
@@ -77,9 +77,29 @@ It is simulation-only: DB CHECKs force `mode='SIMULATION'`, and it has no SMTP, 
 
 Then extend it with a real email channel next to its simulated call channel, keeping its compliance engine (POPIA s69, CPA, suppression, caps, emergency stop) as the single gate.
 
+## Phase 3: port record (2026-12-14)
+
+- Copied from `139e433`, unchanged:
+  - `admin_api/app/sales/*` and `routes_sales_assistant.py`
+  - `admin_api/app/schemas/sales_assistant.py` and `shared/models/sales_assistant.py`
+  - tests and docs, the cost-model scripts
+  - `shared/migrations/lock_safety.py` (a migration helper)
+- **Migrations re-chained:** `0088` → `0058b_sales_assistant` (revises `0058a`) and `0089` → `0058c_sales_crm_qualification`. The schema is unchanged. Up/down/up was verified on a fresh Postgres that has Supabase-style roles.
+- **Voice dependency isolated:** `backend/app/voice/{types,synthetic}` and `normalize_number` are vendored into `admin_api/app/sales/voice.py`. They are pure Python. The release candidate's voice-ordering prototype is **not** ported. When the candidate merges, consolidate onto `backend/app/voice`.
+- **Settings and wiring:**
+  - `SALES_ASSISTANT_ENABLED` (default false) and the `SALES_LOOKUP_HMAC_KEY*` settings were added to config.
+  - Admin start-up refuses to run with Mia on unless `CREDENTIALS_ENCRYPTION_KEY` is set and `SALES_LOOKUP_HMAC_KEY` is at least 32 characters.
+  - The router is mounted under `/admin/sales-assistant`, behind `require_super_admin`.
+- **Test harness:** `tests/integration/_db.py` now uses `autoflush=False`, matching production `backend/app/db/session.py`. That was the release candidate's own fix.
+- **Not ported:**
+  - `admin_api/app/services/ai_email_suppression.py`, which would be unused on main. Its 3 tests are skipped with the reason stated.
+  - Sales wallets, the voice-ordering prototype and all other release-candidate features.
+- **Pre-existing defect (BUG-0294):** 4 Mia real-DB tests hard-code dates around 2026-12-01, while the database stamps `now()`. Since 2026-12-14 they fail, and they fail the same way on `139e433`. Fix: inject a clock or move the fixtures to dates relative to today.
+- **Admin UI:** `feat/sales-assistant-ui` `0ba8155` is mixed with release-candidate UI (events, organisations, and others). It needs the same selective port, which is scheduled with Phase 9 (dashboard).
+
 ## Migration chain note
 
-Production is at `0058` and now gains `0058a`. The release candidate also branches from `0058` (`0059`–`0087`). Whichever merges second needs an Alembic merge revision, because `start.sh` runs `upgrade head`, which fails with two heads. Both sides only add tables or columns, so merge order is free.
+Production is at `0058`; these branches add `0058a` (contact) and `0058b`/`0058c` (Mia). The release candidate also branches from `0058` (`0059`–`0087`). Whichever merges second needs an Alembic merge revision, because `start.sh` runs `upgrade head`, which fails with two heads. Both sides only add tables or columns, so merge order is free.
 
 ## Environment variables added
 

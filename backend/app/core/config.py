@@ -158,6 +158,23 @@ class Settings(BaseSettings):
     MIA_SMTP_PASSWORD: str = ""
     MIA_FROM_ADDRESS: str = "mia@nextgenintelligence.co.za"
     MIA_FROM_NAME: str = "Mia, NextGen Intelligence AI assistant"
+
+    # ── NextGen internal AI sales assistant "Mia" (docs/SALES_ASSISTANT.md) ─
+    # OFF by default: every /admin/sales-assistant route answers 404 until on.
+    # Simulation only: there is no live telephony, calendar or messaging
+    # adapter in the code base, and the DB refuses non-SIMULATION campaigns.
+    SALES_ASSISTANT_ENABLED: bool = False
+    # Key for the HMAC used to de-duplicate and suppress phone numbers / e-mails
+    # without storing them in clear. Required (>= 32 chars) outside
+    # development/test: the sales routes refuse to run without it there.
+    SALES_LOOKUP_HMAC_KEY: str = ""
+    # Identifier stored next to every hash made with the current key (sales_leads / sales_suppressions
+    # .hmac_key_id), so a key rotation can find what still needs re-hashing. Change it WITH the key.
+    SALES_LOOKUP_HMAC_KEY_ID: str = "v1"
+    # During a rotation only: the previous key and its id. Look-ups (suppression, de-dupe) try both keys,
+    # new hashes use the current key. Procedure: docs/SALES_ASSISTANT_COMPLIANCE.md section 7.
+    SALES_LOOKUP_HMAC_KEY_PREVIOUS: str = ""
+    SALES_LOOKUP_HMAC_KEY_PREVIOUS_ID: str = ""
     ALLOWED_ORIGINS: str = "https://nextgenintelligence.co.za,https://app.nextgenintelligence.co.za,https://staff.nextgenintelligence.co.za,https://admin.nextgenintelligence.co.za,http://localhost:3000,http://localhost:3001,http://localhost:5173,http://localhost:5174,http://localhost:5175"
 
     # ── Database ─────────────────────────────────────────────────────────
