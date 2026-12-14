@@ -91,6 +91,10 @@ class OrderSource(str, enum.Enum):
     MANUAL = "MANUAL"
     ADMIN = "ADMIN"
     POS = "POS"
+    # Guest order from the public online-ordering storefront (migration 0058a).
+    # Collected at the counter and paid there (cash or card), so it is an
+    # in-store sale for till/analytics purposes.
+    WEB = "WEB"
     # Marketplace channels - paid on the platform, imported from a report.
     UBER_EATS = "UBER_EATS"
     MR_D = "MR_D"
@@ -108,6 +112,7 @@ EXTERNAL_ORDER_SOURCES: frozenset[str] = frozenset({
 #: Everything the restaurant sold and collected for itself.
 IN_STORE_ORDER_SOURCES: frozenset[str] = frozenset({
     OrderSource.POS.value,
+    OrderSource.WEB.value,
     OrderSource.WHATSAPP.value,
     OrderSource.MANUAL.value,
     OrderSource.ADMIN.value,

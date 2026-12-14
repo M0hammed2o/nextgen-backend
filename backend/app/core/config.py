@@ -395,6 +395,10 @@ class Settings(BaseSettings):
     # backend/app/receipts/token.py) — this is defence in depth, not the
     # only protection.
     RECEIPT_PUBLIC_RATE_LIMIT_PER_MINUTE: int = 30
+    # Public online-ordering storefront (routes_online_ordering.py): the base
+    # URL printed in QR codes and shown to managers. The storefront itself is
+    # a separate static app; this only builds links to it.
+    ONLINE_ORDERING_PUBLIC_BASE_URL: str = "https://order.nextgenintelligence.co.za"
 
     # ── Delivery marketplace integrations (Uber Eats live API) ────────────
     # Platform-wide app credentials (Uber issues ONE client_id/secret per

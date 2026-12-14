@@ -465,6 +465,7 @@ async def create_order(
 async def list_orders(
     status: str | None = None,
     live: bool = False,
+    source: str | None = Query(default=None, max_length=32, pattern=r"^[A-Z_]+$"),
     cursor: str | None = None,
     limit: int = Query(default=25, ge=1, le=100),
     user: AuthUser = Depends(require_staff_or_above),
@@ -477,6 +478,9 @@ async def list_orders(
     - Cursor-based pagination
     """
     query = select(Order).where(Order.business_id == user.business_id)
+    if source:
+        # Optional channel filter, e.g. ?source=WEB for the online-orders list.
+        query = query.where(Order.source == source)
 
     if live:
         query = query.where(Order.status.in_(LIVE_STATUSES))

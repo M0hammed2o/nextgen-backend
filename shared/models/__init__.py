@@ -27,6 +27,7 @@ from shared.models.loyalty import LoyaltyProgram, LoyaltyReward, LoyaltyTransact
 from shared.models.menu import MenuAddOn, MenuCategory, MenuItem
 from shared.models.menu_image import BusinessMenuImage
 from shared.models.message import Message
+from shared.models.online_ordering import OnlineOrder
 from shared.models.order import Order, OrderEvent, OrderItem
 from shared.models.pos_payment import POSPaymentAllocation, POSPaymentLinkIntent
 from shared.models.push_subscription import PushSubscription
@@ -74,6 +75,7 @@ __all__ = [
     "MenuItem",
     "Message",
     "MessageOutbox",
+    "OnlineOrder",
     "Order",
     "OrderEvent",
     "OrderItem",

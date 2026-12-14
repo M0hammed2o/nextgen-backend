@@ -10,7 +10,7 @@ Model 1: whatsapp_access_token_encrypted REMOVED.
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -170,6 +170,30 @@ class Business(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         String(255), nullable=True,
         comment="Short trading name shown in the UI. Falls back to `name`, which stays "
                 "the legal/registered name used on NextGen's commercial invoices."
+    )
+    # ── Public online ordering (migration 0058a) ─────────────────────────
+    # Default OFF for every business. The owner/manager switches it on from
+    # the dashboard; `slug` (above) is the public storefront path.
+    online_ordering_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False, server_default="false",
+        comment="Public online ordering storefront on/off (owner/manager)",
+    )
+    online_ordering_paused: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False, server_default="false",
+        comment="Temporary pause; the storefront shows the menu but refuses orders",
+    )
+    online_ordering_hours: Mapped[dict | None] = mapped_column(
+        JSONB, nullable=True,
+        comment="Same shape as business_hours. NULL = follow business_hours",
+    )
+    online_ordering_payment_methods: Mapped[list] = mapped_column(
+        JSONB, default=lambda: ["CASH", "CARD"], nullable=False,
+        server_default=text("'[\"CASH\", \"CARD\"]'::jsonb"),
+        comment="Pay-at-collection methods offered online: CASH and/or CARD",
+    )
+    online_ordering_prep_minutes: Mapped[int] = mapped_column(
+        Integer, default=15, nullable=False, server_default="15",
+        comment="Estimated preparation time shown to the customer",
     )
     brand_theme: Mapped[str] = mapped_column(
         String(8), nullable=False, server_default="LIGHT",

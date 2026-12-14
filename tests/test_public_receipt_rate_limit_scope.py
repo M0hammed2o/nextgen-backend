@@ -212,6 +212,13 @@ _EXPECTED_FIXED_SCOPE_ROUTES: dict[str, str] = {
     # parameter — see routes_delivery_webhook.py's own module docstring for
     # the identical BUG-0077 rationale applied pre-emptively.
     "backend.app.api.v1.routes_delivery_webhook.delivery_webhook": "delivery_webhook",
+    # 2026-12-14, public online ordering: {slug} and {token} are path
+    # parameters, same BUG-0077 shape. submit_order carries two limits (per
+    # IP "online_order_ip" and per tenant "online_order_tenant", keyed by
+    # slug); the comprehension below keeps the last one registered.
+    "backend.app.api.v1.routes_online_ordering.storefront_menu": "online_menu",
+    "backend.app.api.v1.routes_online_ordering.submit_order": "online_order_ip",
+    "backend.app.api.v1.routes_online_ordering.track_order": "online_track",
 }
 
 

@@ -316,6 +316,10 @@ from backend.app.api.v1.routes_inventory import router as inventory_router
 from backend.app.api.v1.routes_recipes import router as recipes_router
 from backend.app.api.v1.routes_receipts import digital_receipts_usage_router, router as receipts_router
 from backend.app.api.v1.routes_receipt_public import router as receipt_public_router
+from backend.app.api.v1.routes_online_ordering import (
+    manager_router as online_ordering_manager_router,
+    public_router as online_ordering_public_router,
+)
 from backend.app.api.v1.routes_stocktake import router as stocktake_router
 from backend.app.api.v1.routes_wastage import router as wastage_router
 from backend.app.api.v1.routes_billing import router as billing_settings_router
@@ -367,6 +371,10 @@ app.include_router(digital_receipts_usage_router, prefix=PREFIX)
 # docstring for why this is mounted under the standard /v1 prefix rather
 # than an unprecedented un-prefixed route).
 app.include_router(receipt_public_router, prefix=PREFIX)
+# Public online-ordering storefront API (menu/order/track by slug or token,
+# no auth; tenant resolved from the slug only) + its owner/manager settings.
+app.include_router(online_ordering_public_router, prefix=PREFIX)
+app.include_router(online_ordering_manager_router, prefix=PREFIX)
 app.include_router(billing_settings_router, prefix=PREFIX)
 app.include_router(loyalty_router, prefix=PREFIX)
 app.include_router(specials_router, prefix=PREFIX)
