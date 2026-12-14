@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -192,6 +192,10 @@ async def store_enquiry(
     now = now or datetime.now(timezone.utc)
     digest = dedupe_hash(sub)
     key = sub.idempotencyKey or f"h-{digest[:60]}"
+    # Serialise concurrent submissions of the same content (different keys) for this transaction, so
+    # the 24 h content check below cannot be raced into two rows. Same-key races are caught by the
+    # unique constraint. Transaction-scoped: released at commit/rollback.
+    await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:d))"), {"d": digest})
 
     existing = (await db.execute(select(MarketingEnquiry).where(MarketingEnquiry.idempotency_key == key))).scalar_one_or_none()
     if existing is None:

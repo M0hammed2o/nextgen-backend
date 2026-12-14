@@ -137,3 +137,71 @@ async def test_email_sweep_sends_once_and_audits(db, clean):
     assert row.ack_status == row.notify_status == "sent"
     events = (await db.execute(select(MarketingEnquiryEvent.event).where(MarketingEnquiryEvent.enquiry_id == row.id))).scalars().all()
     assert sorted(events) == ["ack_sent", "notify_sent", "received"]
+
+
+# ── concurrency ────────────────────────────────────────────────────────────
+
+async def _store_in_own_session(sub):
+    async with get_session_factory()() as s:
+        row, created = await store_enquiry(s, sub, ip_hash="", user_agent="")
+        return row.id, created
+
+
+async def test_concurrent_same_key_stores_one_row(db, clean):
+    import asyncio
+    sub = ContactSubmission.model_validate(payload())
+    results = await asyncio.gather(*[_store_in_own_session(sub) for _ in range(5)])
+    assert len({rid for rid, _ in results}) == 1 and sum(c for _, c in results) == 1
+    assert await _count(db, sub.email) == 1
+
+
+async def test_concurrent_same_content_different_keys_stores_one_row(db, clean):
+    import asyncio
+    base = payload()
+    subs = [ContactSubmission.model_validate({**base, "idempotencyKey": str(uuid.uuid4())}) for _ in range(5)]
+    results = await asyncio.gather(*[_store_in_own_session(s) for s in subs])
+    assert sum(c for _, c in results) == 1
+    assert await _count(db, base["email"]) == 1
+
+
+async def test_concurrent_email_sweeps_send_each_email_once(db, clean):
+    import asyncio
+    import types
+    for _ in range(3):
+        await store_enquiry(db, ContactSubmission.model_validate(payload()), ip_hash="", user_agent="")
+    sent = []
+
+    async def slow_sender(_s, msg):
+        await asyncio.sleep(0.05)
+        body = msg.get_content()
+        ident = next((l.split(":", 1)[1].strip() for l in body.splitlines() if l.startswith("Enquiry ID:")), msg["To"])
+        sent.append(("notify" if msg["To"] == "info@nextgenintelligence.co.za" else "ack", ident))
+
+    settings = types.SimpleNamespace(
+        MIA_SMTP_HOST="h", MIA_SMTP_PORT=465, MIA_SMTP_USERNAME="u", MIA_SMTP_PASSWORD="p",
+        MIA_FROM_ADDRESS="mia@nextgenintelligence.co.za", MIA_FROM_NAME="Mia", MARKETING_CONTACT_NOTIFY_TO="info@nextgenintelligence.co.za",
+    )
+
+    async def sweep():
+        async with get_session_factory()() as s:
+            return await mailer.send_due(s, settings, sender=slow_sender)
+
+    await asyncio.gather(sweep(), sweep(), sweep())
+    assert len(sent) == 6 and len(set(sent)) == 6  # 3 enquiries x (ack + notify), no duplicates
+
+
+# ── isolation from the Supabase REST roles ───────────────────────────────
+
+async def test_rls_enabled_and_api_roles_have_no_access(db):
+    from sqlalchemy import text
+    rls = (await db.execute(text(
+        "select relname, relrowsecurity from pg_class where relname in ('marketing_enquiries','marketing_enquiry_events')"
+    ))).all()
+    assert len(rls) == 2 and all(on for _, on in rls)
+    roles = (await db.execute(text("select rolname from pg_roles where rolname in ('anon','authenticated')"))).scalars().all()
+    if not roles:
+        pytest.skip("no Supabase API roles in this database")
+    for role in roles:
+        for table in ("marketing_enquiries", "marketing_enquiry_events"):
+            ok = (await db.execute(text("select has_table_privilege(:r, :t, 'SELECT')"), {"r": role, "t": table})).scalar_one()
+            assert ok is False, f"{role} can read {table}"

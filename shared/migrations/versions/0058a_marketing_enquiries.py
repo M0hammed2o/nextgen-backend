@@ -18,6 +18,8 @@ down_revision = "0058_business_menu_images"
 branch_labels = None
 depends_on = None
 
+_TABLES = ("marketing_enquiries", "marketing_enquiry_events")
+
 
 def upgrade() -> None:
     op.create_table(
@@ -76,6 +78,26 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
     )
     op.create_index("ix_marketing_enquiry_events_enquiry_id", "marketing_enquiry_events", ["enquiry_id"])
+
+    # Supabase exposes the public schema through its REST API (PostgREST) to the `anon` and
+    # `authenticated` roles. These tables hold NextGen's own prospects' personal information and are
+    # only ever read by the backend (the table owner, which RLS does not restrict). Enable RLS with no
+    # policies (= deny for every non-owner role) and revoke the API roles' grants where they exist.
+    for table in _TABLES:
+        op.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
+        op.execute(
+            f"""
+            DO $$
+            DECLARE r text;
+            BEGIN
+              FOREACH r IN ARRAY ARRAY['anon', 'authenticated'] LOOP
+                IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
+                  EXECUTE format('REVOKE ALL ON TABLE {table} FROM %I', r);
+                END IF;
+              END LOOP;
+            END $$;
+            """
+        )
 
 
 def downgrade() -> None:
