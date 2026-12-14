@@ -213,14 +213,30 @@ class TestDefaultOffAndSettings:
         assert (await client.patch("/v1/business/online-ordering/settings", headers=_mgr(b),
                                    json={"slug": "Bad Slug!"})).status_code == 422
 
-    async def test_slug_change_unique(self, db, client, shop, other):
+    async def test_slug_not_manager_editable(self, client, shop, other):
+        # A freed slug could be claimed by another tenant and capture printed QR codes.
         r = await client.patch("/v1/business/online-ordering/settings", headers=_mgr(shop["biz"]),
-                               json={"slug": other["biz"].slug})
-        assert r.status_code == 409
-        new = f"oo-renamed-{uuid.uuid4().hex[:6]}"
-        r = await client.patch("/v1/business/online-ordering/settings", headers=_mgr(shop["biz"]), json={"slug": new})
-        assert r.status_code == 200 and r.json()["slug"] == new
-        assert (await client.get(f"/v1/online/{new}/menu")).status_code == 200
+                               json={"slug": f"oo-renamed-{uuid.uuid4().hex[:6]}"})
+        assert r.status_code == 422
+        s = (await client.get("/v1/business/online-ordering/settings", headers=_mgr(shop["biz"]))).json()
+        assert s["slug"] == shop["biz"].slug
+
+    async def test_tracking_hides_item_notes_and_control_chars_stripped(self, db, client, shop):
+        body = _order_body(shop, customer_name="Th\u202eandi\u200b Mokoena")
+        body["items"][0]["special_instructions"] = "nut allergy"
+        r = await client.post(f"/v1/online/{shop['biz'].slug}/orders", json=body)
+        t = (await client.get(f"/v1/online/track/{r.json()['tracking_token']}")).text
+        assert "nut allergy" not in t
+        order = (await db.execute(select(Order).where(Order.business_id == shop["biz"].id))).scalar_one()
+        assert order.customer_name == "Thandi Mokoena"
+        body2 = _order_body(shop)
+        body2["items"][0]["selected_option_ids"] = {f"g{i}": "x" for i in range(25)}
+        assert (await client.post(f"/v1/online/{shop['biz'].slug}/orders", json=body2)).status_code == 422
+
+    def test_tracking_token_redacted_from_access_logs(self):
+        from backend.app.core.middleware import _mask_string
+        tok = "LtiM2W44scfiou1JRV25rS7weJujSZxEYeadp7FcrGo"
+        assert tok not in _mask_string(f'"GET /v1/online/track/{tok} HTTP/1.1" 200')
 
     async def test_staff_role_cannot_use_manager_settings(self, client, shop):
         # The real dependency (no override) must reject; prove by removing the override.

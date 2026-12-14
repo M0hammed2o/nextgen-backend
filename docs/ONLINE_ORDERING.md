@@ -53,7 +53,7 @@ Manager (JWT, OWNER/MANAGER, `business_id` from the token only):
 
 | Method | Path | Notes |
 |---|---|---|
-| GET/PATCH | `/v1/business/online-ordering/settings` | `enabled`, `paused`, `slug` (unique, `^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$`), `hours` (same shape as `business_hours`) or `use_business_hours`, `payment_methods` (CASH/CARD), `prep_minutes` (1-240). Every change writes an `online_ordering.settings_updated` audit event. |
+| GET/PATCH | `/v1/business/online-ordering/settings` | `enabled`, `paused`, `hours` (same shape as `business_hours`) or `use_business_hours`, `payment_methods` (CASH/CARD), `prep_minutes` (1-240). Every change writes an `online_ordering.settings_updated` audit event. The slug is **not** editable here (a freed slug could be claimed by another tenant and capture its printed QR codes); a platform admin sets it via the admin API. |
 | GET | `/v1/business/online-ordering/qr.png?scale=` / `qr.svg` | QR of the public link (segno, error correction M). |
 | GET | `/v1/business/online-ordering/summary?days=` | Online (WEB) vs in-person (POS/WhatsApp/manual/admin) orders and sales; cancelled/voided/refunded excluded; marketplace excluded. |
 | GET | `/v1/business/orders?source=WEB` | New optional filter on the existing list. |
@@ -101,6 +101,9 @@ file's `down_revision` to the release head before deploying (the migration touch
 - Spam: honeypot field, per-IP and per-tenant limits (slowapi on the existing Redis limiter, fixed scopes so
   a path parameter cannot multiply buckets, BUG-0077), input length limits, max 30 lines × 50 quantity.
 - The storefront sends `credentials: "omit"` and never holds a JWT.
+- The tracking token is redacted from access logs by the same path pattern as the receipt token (BUG-0076 pattern, `core/middleware.py`).
+- Free text (name, notes) has control, zero-width and bidi-override characters stripped; option selections are capped (20 entries, 64 chars).
+- Known limit (Low/Medium, from the 2026-12-14 security review): the 60/min per-store limit is keyed by slug before the store is looked up, so ~6 IPs could exhaust one store's budget at peak. Mitigation to build before scale: charge the per-store limit only for valid, accepting stores, or raise it and alert.
 
 ## 6. POPIA notes
 
@@ -108,7 +111,7 @@ file's `down_revision` to the release head before deploying (the migration touch
   order). Stored on the order like any other channel. No account, no email, no address, no marketing consent,
   no cookies; the storefront uses sessionStorage (cart, checkout key) and localStorage (last tracking link) on
   the customer's own device only.
-- The tracking page shows the first name only, never the phone number.
+- The tracking page shows the first name only, never the phone number, and never per-item notes (they can hold allergy/health details).
 - Purpose limitation: the phone is shown to staff on the order; it is not added to the WhatsApp customer
   list or used for marketing.
 - Retention follows the existing order retention (none is defined platform-wide yet; same gap as every

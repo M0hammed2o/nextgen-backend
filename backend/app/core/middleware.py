@@ -87,7 +87,9 @@ _REDACTED = "***"
 # data (bearer-equivalent, see routes_receipt_public.py), so the path segment
 # itself is redacted. Length-gated so ordinary short paths are untouched;
 # real tokens are ~43 url-safe base64 characters (secrets.token_urlsafe(32)).
-_RECEIPT_PATH_PATTERN = re.compile(r"(/r/)([A-Za-z0-9_\-]{20,})")
+# The online-ordering tracking token (/v1/online/track/<token>, 2026-12) is the
+# same kind of path bearer and is redacted by the same pattern.
+_RECEIPT_PATH_PATTERN = re.compile(r"(/(?:r|online/track)/)([A-Za-z0-9_\-]{20,})")
 
 
 # Third-party loggers that emit credential-bearing URLs. These are the ACTUAL

@@ -96,6 +96,16 @@ PAYMENT_LABELS = {
 }
 
 
+_CTRL = re.compile(r"[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
+
+
+def _clean(v: str | None) -> str | None:
+    """Strip control, zero-width and bidi-override characters (they reach staff screens and printers)."""
+    if v is None:
+        return None
+    return _CTRL.sub("", v).strip() or None
+
+
 def _slug_key(request: Request) -> str:
     return "tenant:" + str(request.path_params.get("slug", ""))[:64]
 
@@ -162,6 +172,18 @@ class LineIn(BaseModel):
     add_on_ids: list[uuid.UUID] = Field(default_factory=list, max_length=20)
     special_instructions: str | None = Field(default=None, max_length=200)
 
+    @field_validator("selected_option_ids")
+    @classmethod
+    def _opts(cls, v: dict[str, str]) -> dict[str, str]:
+        if len(v) > 20 or any(len(k) > 64 or len(x) > 64 for k, x in v.items()):
+            raise ValueError("too many or too long option selections")
+        return v
+
+    @field_validator("special_instructions")
+    @classmethod
+    def _line_note(cls, v: str | None) -> str | None:
+        return _clean(v)
+
 
 class OrderIn(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -181,7 +203,7 @@ class OrderIn(BaseModel):
     @field_validator("customer_name")
     @classmethod
     def _name(cls, v: str) -> str:
-        v = " ".join(v.split())
+        v = " ".join((_clean(v) or "").split())
         if not v:
             raise ValueError("Please enter your name")
         return v
@@ -199,7 +221,7 @@ class OrderIn(BaseModel):
     @field_validator("special_instructions")
     @classmethod
     def _notes(cls, v: str | None) -> str | None:
-        return v.strip() or None if v is not None else None
+        return _clean(v)
 
 
 class OrderOut(BaseModel):
@@ -264,7 +286,9 @@ class SettingsUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: bool | None = None
     paused: bool | None = None
-    slug: str | None = None
+    # The public slug is NOT editable here: a freed slug could be claimed by
+    # another tenant and capture printed QR codes. It is set by a platform
+    # admin (admin API) only.
     # dict of day -> {open, close} | null; send use_business_hours=true to clear.
     hours: dict[str, DayHours | None] | None = None
     use_business_hours: bool | None = None
@@ -276,13 +300,6 @@ class SettingsUpdate(BaseModel):
     def _days(cls, v):
         if v is not None and any(k not in DAY_KEYS for k in v):
             raise ValueError("hours keys must be mon..sun")
-        return v
-
-    @field_validator("slug")
-    @classmethod
-    def _slug(cls, v):
-        if v is not None and not SLUG_RE.fullmatch(v):
-            raise ValueError("slug must be 1-48 lowercase letters, digits or inner hyphens")
         return v
 
 
@@ -651,7 +668,10 @@ async def track_order(token: str, request: Request, response: Response, db: Asyn
         opts = [str(o.get("option_name") or o.get("name") or "") for o in (it.selected_options_snapshot or [])]
         opts += ["+ " + str(a.get("name") or "") for a in (it.add_ons_snapshot or [])]
         items.append(TrackingItem(name=it.name_snapshot, quantity=it.quantity, line_total_cents=it.line_total_cents,
-                                  options=[o for o in opts if o.strip("+ ")], special_instructions=it.special_instructions))
+                                  options=[o for o in opts if o.strip("+ ")],
+                                  # Item notes can hold allergy/health details (POPIA special
+                                  # information); staff see them, the public token holder does not.
+                                  special_instructions=None))
     return TrackingOut(
         business_name=business.brand_display_name or business.name,
         business_slug=business.slug,
@@ -709,11 +729,6 @@ async def update_settings(
 ):
     b = await _own_business(db, user, lock=True)
     before = _settings_out(b).model_dump(mode="json")
-    if body.slug is not None and body.slug != b.slug:
-        taken = (await db.execute(select(Business.id).where(Business.slug == body.slug, Business.id != b.id))).first()
-        if taken:
-            raise AppError("SLUG_TAKEN", "That link name is already in use", 409)
-        b.slug = body.slug
     if body.enabled is not None:
         b.online_ordering_enabled = body.enabled
     if body.paused is not None:
@@ -728,11 +743,7 @@ async def update_settings(
         b.online_ordering_payment_methods = list(body.payment_methods)
     if body.prep_minutes is not None:
         b.online_ordering_prep_minutes = body.prep_minutes
-    try:
-        await db.flush()
-    except IntegrityError:
-        await db.rollback()
-        raise AppError("SLUG_TAKEN", "That link name is already in use", 409)
+    await db.flush()
     after = _settings_out(b).model_dump(mode="json")
     db.add(AuditEvent(
         scope=AuditScope.BUSINESS.value, business_id=user.business_id, actor_user_id=user.user_id,
