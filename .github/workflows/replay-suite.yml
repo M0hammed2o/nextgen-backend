@@ -68,6 +68,25 @@ jobs:
         env:
           DATABASE_URL: "postgresql+asyncpg://postgres:postgres@localhost/nextgen"
 
+      # BUG-0284 / docs/TEST_NETWORK_POLICY.md: the test job holds NO real secrets (none are referenced anywhere in
+      # this workflow, and no `secrets.*` is passed to a test step). tests/_netguard.py is loaded by pytest.ini and
+      # the repo-root conftest.py for every run; it refuses every non-loopback connection (the postgres/redis
+      # services above are on localhost), fails any test that attempts one even if the app swallows the error, and
+      # forces ENVIRONMENT=test with blank provider credentials. This step proves the guard is wired in CI and
+      # fails the job if it ever is not.
+      - name: Assert the test network guard is active
+        run: |
+          python -m pytest tests/test_netguard_policy.py -q -p no:cacheprovider
+          python - <<'PY'
+          import subprocess, sys
+          out = subprocess.run([sys.executable, "-m", "pytest", "tests/test_business_hours.py", "-q",
+                                "-p", "no:cacheprovider"], capture_output=True, text=True).stdout
+          assert "netguard: 0 external network attempt(s)" in out, out
+          PY
+        env:
+          DATABASE_URL: "postgresql+asyncpg://postgres:postgres@localhost/nextgen"
+          REDIS_URL: "redis://localhost:6379/0"
+
       - name: Run unit + integration tests
         run: python -m pytest tests/ --ignore=tests/replay --tb=short -q
         env:
@@ -76,7 +95,6 @@ jobs:
           JWT_SECRET_KEY: "ci-test-secret"
           META_VERIFY_TOKEN: "ci-verify-token"
           WHATSAPP_DEFAULT_ACCESS_TOKEN: "ci-token"
-          OPENAI_API_KEY: "ci-key"
 
       - name: Run Conversation Replay Suite
         run: python -m pytest tests/replay/ -v --tb=short
@@ -86,7 +104,6 @@ jobs:
           JWT_SECRET_KEY: "ci-test-secret"
           META_VERIFY_TOKEN: "ci-verify-token"
           WHATSAPP_DEFAULT_ACCESS_TOKEN: "ci-token"
-          OPENAI_API_KEY: "ci-key"
 
       # Upload replay results as an artifact so engineers can inspect failures
       - name: Upload replay results

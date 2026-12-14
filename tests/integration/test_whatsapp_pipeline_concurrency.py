@@ -51,27 +51,46 @@ from shared.models.message import Message
 from tests.integration._db import get_session_factory
 
 
-def _patches():
-    return (
-        patch("backend.app.bot.pipeline.whatsapp_sender.send_text_message", new=AsyncMock(return_value="wamid.SENT")),
-        patch("backend.app.bot.pipeline.whatsapp_sender.send_image_message", new=AsyncMock(return_value=None)),
-    )
+def _patched_senders():
+    """
+    Patch the WhatsApp senders ONCE, around a whole group of sends. The patches used to be entered inside each
+    `_send` coroutine; under `asyncio.gather` the overlapping patch() blocks exit out of order and one restores the
+    other's stub as the "original", leaking a fake sender into later tests -- and, in a reviewer's variant, letting
+    the real sender run (BUG-0284: one POST reached Meta). One outer patch saves the real functions before the race
+    and restores them afterwards. The tests that use this also assert the restore (see _assert_senders_restored).
+    """
+    from contextlib import ExitStack
+
+    stack = ExitStack()
+    stack.enter_context(patch("backend.app.bot.pipeline.whatsapp_sender.send_text_message",
+                              new=AsyncMock(return_value="wamid.SENT")))
+    stack.enter_context(patch("backend.app.bot.pipeline.whatsapp_sender.send_image_message",
+                              new=AsyncMock(return_value=None)))
+    return stack
 
 
 async def _send(phone_number_id, wa_message_id, wa_id, text):
+    # No patching in here: callers wrap the call(s) in `with _patched_senders():` (see above).
     async with get_session_factory()() as db:
-        p1, p2 = _patches()
-        with p1, p2:
-            await process_inbound_message(
-                db=db,
-                phone_number_id=phone_number_id,
-                wa_message_id=wa_message_id,
-                wa_id=wa_id,
-                msg_text=text,
-                msg_type="text",
-                raw_payload={"id": wa_message_id, "type": "text", "text": {"body": text}},
-                contact_name="Concurrency Test",
-            )
+        await process_inbound_message(
+            db=db,
+            phone_number_id=phone_number_id,
+            wa_message_id=wa_message_id,
+            wa_id=wa_id,
+            msg_text=text,
+            msg_type="text",
+            raw_payload={"id": wa_message_id, "type": "text", "text": {"body": text}},
+            contact_name="Concurrency Test",
+        )
+
+
+def _real_senders():
+    from backend.app.bot import whatsapp_sender as ws
+    return ws.send_text_message, ws.send_image_message
+
+
+def _assert_senders_restored(real):
+    assert _real_senders() == real, "a patched WhatsApp sender leaked out of the test (BUG-0284)"
 
 
 async def test_two_concurrent_deliveries_of_a_brand_new_customers_first_message_do_not_crash(
@@ -92,10 +111,13 @@ async def test_two_concurrent_deliveries_of_a_brand_new_customers_first_message_
     wa_message_id = f"wamid.newcust-{uuid.uuid4().hex[:12]}"
 
     # Must not raise.
-    await asyncio.gather(
-        _send(test_business.whatsapp_phone_number_id, wa_message_id, wa_id, "Hello"),
-        _send(test_business.whatsapp_phone_number_id, wa_message_id, wa_id, "Hello"),
-    )
+    real = _real_senders()
+    with _patched_senders():
+        await asyncio.gather(
+            _send(test_business.whatsapp_phone_number_id, wa_message_id, wa_id, "Hello"),
+            _send(test_business.whatsapp_phone_number_id, wa_message_id, wa_id, "Hello"),
+        )
+    _assert_senders_restored(real)
 
     async with get_session_factory()() as verify_db:
         customers = (
@@ -143,13 +165,16 @@ async def test_two_concurrent_deliveries_of_the_same_wa_message_id_mutate_the_ca
 
     # Establish customer + session sequentially first (matches the real
     # transcript: "Hello" already happened before the failing message).
-    await _send(test_business.whatsapp_phone_number_id, f"wamid.setup-{uuid.uuid4().hex[:12]}", wa_id, "Hello")
+    real = _real_senders()
+    with _patched_senders():
+        await _send(test_business.whatsapp_phone_number_id, f"wamid.setup-{uuid.uuid4().hex[:12]}", wa_id, "Hello")
 
-    race_wa_message_id = f"wamid.race-{uuid.uuid4().hex[:12]}"
-    await asyncio.gather(
-        _send(test_business.whatsapp_phone_number_id, race_wa_message_id, wa_id, "I'll have chips"),
-        _send(test_business.whatsapp_phone_number_id, race_wa_message_id, wa_id, "I'll have chips"),
-    )
+        race_wa_message_id = f"wamid.race-{uuid.uuid4().hex[:12]}"
+        await asyncio.gather(
+            _send(test_business.whatsapp_phone_number_id, race_wa_message_id, wa_id, "I'll have chips"),
+            _send(test_business.whatsapp_phone_number_id, race_wa_message_id, wa_id, "I'll have chips"),
+        )
+    _assert_senders_restored(real)
 
     async with get_session_factory()() as verify_db:
         msgs = (

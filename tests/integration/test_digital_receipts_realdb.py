@@ -344,7 +344,10 @@ class TestCashOnCollectionTrigger:
         )
         user = _staff(business.id)
 
-        with patch("backend.app.bot.whatsapp_sender.send_template_message", _ok_send()) as mock:
+        # BUG-0284: update_order_status also sends the customer status notification (send_notification_message);
+        # it must be stubbed too or the test reaches the Meta Graph API (the guard now fails such a test).
+        with patch("backend.app.bot.whatsapp_sender.send_notification_message", new_callable=AsyncMock), \
+             patch("backend.app.bot.whatsapp_sender.send_template_message", _ok_send()) as mock:
             await update_order_status(
                 order.id, StatusUpdateRequest(status="COLLECTED"), user=user, db=db,
             )
@@ -378,7 +381,10 @@ class TestCashOnCollectionTrigger:
         )
         user = _staff(business.id)
 
-        with patch("backend.app.bot.whatsapp_sender.send_template_message", _ok_send()) as mock:
+        # BUG-0284: update_order_status also sends the customer status notification (send_notification_message);
+        # it must be stubbed too or the test reaches the Meta Graph API (the guard now fails such a test).
+        with patch("backend.app.bot.whatsapp_sender.send_notification_message", new_callable=AsyncMock), \
+             patch("backend.app.bot.whatsapp_sender.send_template_message", _ok_send()) as mock:
             await update_order_status(order.id, StatusUpdateRequest(status="COLLECTED"), user=user, db=db)
 
         assert mock.call_count == 0
