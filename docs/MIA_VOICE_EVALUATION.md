@@ -18,16 +18,18 @@ on a primary page. **Unknown** = not settled; the text says what would settle it
   and settings may only narrow it), SA public holidays, a verified VOICE_CALL consent record per lead, a suppression list,
   daily and monthly caps, an emergency stop, and `recording_enabled=False` by default.
 
-**Finding (Verified, important):** in costs.py, the Twilio mobile rate is `0.0499` USD/min. Twilio's ZA page shows $0.0499/min only for
-calls "from certain other countries". For a call from a Twilio-ZA number to an SA mobile, the rate is **$0.3749/min** ([Twilio ZA voice pricing](https://www.twilio.com/voice/pricing/za);
-also [close.com reseller copy, Nov 2026](https://close.com/telephony-pricing/south-africa)). As a result, the Twilio profiles understate the cost of a mobile call about 7.5 times.
+**Correction (2026-12-15, Verified at [twilio.com/en-us/voice/pricing/za](https://www.twilio.com/en-us/voice/pricing/za)):** an earlier version of this
+document said costs.py understated Twilio mobile calls about 7.5 times. **That was wrong.** Twilio's ZA page splits rates by caller ID:
+from a Twilio-ZA number, an SA mobile costs **$0.0499/min** and a landline **$0.0362/min**. From a non-ZA caller ID, a mobile costs $0.3749/min and a
+landline $0.4725/min. costs.py's 0.0499 is therefore correct for the intended set-up (a Twilio-ZA number). The non-ZA rates are now
+the separate profile `twilio_non_za_caller_id`, and `USD_TO_ZAR` is 17.61 (open.er-api.com, 2026-12-15).
 This document records the problem only; costs.py was not edited, because the task allowed changes to this file alone.
 
 ## 2. Phone numbers and carriage
 
 | Option | Numbers | Outbound to SA mobile | Outbound to SA landline | Inbound | Label |
 |---|---|---|---|---|---|
-| Twilio Programmable Voice | Local $1.50/mo, mobile $4.00/mo | $0.3749/min (ZA origin) | $0.0362/min | $0.0107/min | Verified ([twilio.com/voice/pricing/za](https://www.twilio.com/voice/pricing/za)) |
+| Twilio Programmable Voice | Local $1.50/mo, mobile $4.00/mo | $0.0499/min (ZA caller ID); $0.3749/min (non-ZA caller ID) | $0.0362/min (ZA); $0.4725/min (non-ZA) | $0.0107/min | Verified ([twilio.com/voice/pricing/za](https://www.twilio.com/voice/pricing/za)) |
 | Twilio Elastic SIP Trunking | n/a | $0.3709/min | $0.0322/min | n/a | Verified ([twilio.com/en-us/sip-trunking/pricing/za](https://www.twilio.com/en-us/sip-trunking/pricing/za)) |
 | Switch Telecom (SA SIP trunk) | SA geographic numbers | R0.43-0.49/min; 30 s increments, 60 s minimum | Unknown (rate card undated) | n/a | Likely ([Switch_Telecom_Call_Rates.pdf](https://www.switchtel.co.za/download/Switch_Telecom_Call_Rates.pdf), undated) |
 | Switch "unlimited" SIP packages | n/a | Flat fee: R300+VAT for 4 channels, R1,000+VAT for 8 | same | n/a | Likely ([switchtel unlimited VoIP](https://www.switchtel.co.za/?p=5646)); pages disagree with each other. Whether a fair-use policy allows AI or automated calling is Unknown. |
@@ -99,11 +101,11 @@ Shared AI cost for the pipeline: STT 5 × 0.0048 = 0.0240. TTS 2,500/1M × 15 = 
 
 | Stack | Arithmetic (USD unless R) | Per call, mobile | Per call, landline |
 |---|---|---|---|
-| **A. Twilio ZA + Deepgram + Azure en-ZA + mini LLM** (`twilio_deepgram_azure_mini`) | Mobile: 5×0.3749 = 1.8745 + 0.0075 + 5×0.0044 = 0.022 + 0.0685 = **$1.9725** | **R32.82** | 5×0.0362 = 0.181 + 0.0075 + 0.022 + 0.0685 = $0.279 → **R4.64** |
-| **B. SA SIP trunk (Switch rate card) + Deepgram + Azure en-ZA + mini LLM** (`sa_sip_deepgram_azure_mini`) | 5 × R0.49 = R2.45 + R1.14 AI | **R3.59** (plus bridge hosting) | Unknown (the landline rate was not found) |
+| **A. Twilio ZA + Deepgram + Azure en-ZA + mini LLM** (`twilio_deepgram_azure_mini`) | Mobile: 5×0.0499 = 0.2495 + 0.0075 + 5×0.0044 = 0.022 + 0.0685 = **$0.3475** | **R6.12** | 5×0.0362 = 0.181 + 0.0075 + 0.022 + 0.0685 = $0.279 → **R4.91** |
+| **B. SA SIP trunk (Switch rate card) + Deepgram + Azure en-ZA + mini LLM** (`sa_sip_deepgram_azure_mini`) | 5 × R0.49 = R2.45 + R1.21 AI (0.0685 × 17.61) | **R3.66** (plus bridge hosting) | Unknown (the landline rate was not found) |
 | **C. SA SIP + OpenAI realtime-mini class**, at the costs.py assumption of $0.08/min | R2.45 + 5×0.08×16.64 = R6.66 | **R9.11** (Unknown basis) | Unknown |
 
-Cross-check for A, mobile: 1.9725 × 17.0 (the costs.py rate) = R33.53, which is within 2% of R32.82. Telephony makes up 95% of the cost (1.8745/1.9725), so the choice of carrier dominates everything else.
+Cross-check for A, mobile: telephony 5 × 0.0499 × 17.61 = R4.39, plus the rest 0.098 × 17.61 = R1.73, totals R6.12. With a non-ZA caller ID the same call would be 5 × 0.3749 + 0.098 = $1.9725 = R34.74. All rand figures use 17.61 (2026-12-15). The monthly table below was written at 16.64 with the wrong Twilio rate; for Stack A, use the per-call figures here instead.
 
 **Monthly cost (all calls to mobiles, which is the worst case for SA SME owners):**
 
@@ -133,15 +135,15 @@ and engineering time. Volume check: 1,000 calls × 5 min = 5,000 min/month. Spre
 ## 9. Recommendation
 
 **Stack B** (SA SIP trunk + Deepgram Nova-3 + Azure `en-ZA-LeahNeural` + a small LLM, pipelined) is the profile that already exists as `sa_sip_deepgram_azure_mini`.
-It costs **about R3.59 per 5-minute call to a mobile**, versus R32.82 on Twilio. It keeps the existing STT/TTS seams, gives Mia a native SA voice and keeps an auditable transcript for every turn.
-To prototype first, use Twilio (fast, programmable) only for **landline** test calls at about R4.64 per call, or only to the owner's own phone, and cap spend hard.
+It costs **about R3.59 per 5-minute call to a mobile**, versus about R6.12 on Twilio with a ZA number. Twilio is simpler to build against; the SA trunk is cheaper and gives a local carrier. It keeps the existing STT/TTS seams, gives Mia a native SA voice and keeps an auditable transcript for every turn.
+To prototype first, use Twilio (fast, programmable) only for **landline** test calls at about R4.91 per call, or only to the owner's own phone, and cap spend hard.
 Re-evaluate OpenAI Realtime once one test session has been measured; until then its cost is Unknown.
-Before any budget relies on costs.py, its Twilio mobile rate (0.0499) must be corrected to 0.3749. This is a separate change that needs approval.
+costs.py's Twilio ZA rate (0.0499) is correct. The earlier advice to change it to 0.3749 is withdrawn; that rate applies only to a non-ZA caller ID (`twilio_non_za_caller_id`).
 
 ## 10. Owner approvals needed before any live call (in order)
 
 1. Approve this evaluation, and choose between a Stack B trunk and a Twilio prototype, or both.
-2. Approve correcting `costs.py` (Twilio mobile 0.0499 → 0.3749; FX source) and adding an opt-out-register check to compliance.
+2. Approve correcting `costs.py` (done 2026-12-15: FX 17.61 and a non-ZA caller-ID profile; the ZA mobile rate stays 0.0499) and adding an opt-out-register check to compliance.
 3. Obtain counsel sign-off on POPIA s69 consent wording, the AI disclosure script, the recording notice and opt-out handling.
 4. Create the accounts (owner performs this, using company details): carrier (Switch or Twilio), Deepgram, Azure Speech (South Africa North), and the LLM provider. Keys go only into secret storage.
 5. Set provider-side spend caps before any key is issued. Suggested: Twilio balance ≤ $20 with auto-recharge off, and Deepgram/Azure budget alerts at R200.
@@ -150,3 +152,11 @@ Before any budget relies on costs.py, its Twilio mobile rate (0.0499) must be co
 8. Approve the first test calls to the owner's own number only, measure latency and billed cost against §6 and §7, and only then approve calls to consented leads.
 
 **Nothing in this list has been done. No account, number, key or payment exists as a result of this work.**
+
+
+## Inbound calls (added 2026-12-15, mock only)
+
+`run_call(..., inbound=True)` answers through `Telephony.accept()` and never dials. `LeadContext.inbound` makes Mia open with
+"thank you for calling NextGen Intelligence. I'm Mia, an AI assistant", the recording notice, and the offer of a person. She then goes straight to discovery.
+Caller ID can be spoofed, so Mia never reads back anything from a prior lead on an inbound call. A live SIP adapter must implement
+`accept(call_ref)` alongside `dial()`. The provider-neutral contract for both is `telephony.Telephony`. No number has been bought, and no real call has been made.

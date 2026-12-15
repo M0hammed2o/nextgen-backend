@@ -264,6 +264,8 @@ class LeadContext:
     recording: bool
     handover_available: bool
     demo_hours: str = "weekdays between 9 and 5"   # how the rep's hours are spoken (calendar.describe_hours)
+    # Inbound: the caller rang us. Caller ID can be spoofed, so nothing about a prior lead is ever read back.
+    inbound: bool = False
 
 
 # ── Reply guard ──────────────────────────────────────────────────────────────
@@ -318,6 +320,11 @@ class MiaEngine:
         return "Good morning" if h < 12 else "Good afternoon" if h < 17 else "Good evening"
 
     def opening(self) -> str:
+        if self.ctx.inbound:
+            rec = " This call is recorded for quality and training." if self.ctx.recording else ""
+            self.s.phase = "DISCOVERY_BUSINESS"
+            return (f"{self._greeting()}, thank you for calling NextGen Intelligence. I'm Mia, an AI assistant.{rec} "
+                    "You can ask for a person at any time. What does your business do?")
         who = f", am I speaking with {self.ctx.contact_first_name}?" if self.ctx.contact_first_name else "."
         why = ("you're an existing NextGen customer" if self.ctx.consent_basis == "EXISTING_CUSTOMER"
                else f"{self.ctx.business_name} asked to hear about our software")

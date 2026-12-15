@@ -75,6 +75,13 @@ class MockTelephony:
         self.dialled: list[str] = []
         self._call_id = ""
 
+    async def accept(self, call_ref: str) -> DialResult:
+        """Answer an inbound call. Nothing is dialled, so no outbound call is ever placed."""
+        if self.outage:
+            raise ProviderOutage("mock provider unavailable")
+        self._call_id = f"mock-in-{uuid.uuid4().hex[:12]}"
+        return DialResult("ANSWERED", "HUMAN", 0, self._call_id)
+
     async def dial(self, to_e164: str, call_ref: str) -> DialResult:
         self.dialled.append(to_e164)
         if self.outage:

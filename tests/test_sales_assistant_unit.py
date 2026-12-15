@@ -705,3 +705,33 @@ def test_merge_newest_value_wins_and_lists_accumulate():
     assert m["current_system"] == "Excel" and m["decision_maker"] is True and m["timeline_bucket"] == "SHORT"
     assert m["product"] == "POS" and m["problems"] == ["slow orders", "stock"]      # oldest first, de-duplicated
     assert m["open_questions"] == ["Does it do X?"]
+
+
+# ── Inbound calls (mock provider only) ───────────────────────────────────────
+
+async def _inbound(steps, *, recording=False, outage=False):
+    c = LeadContext("Unknown caller", None, (), None, None, recording, False, inbound=True)
+    eng = MiaEngine(c, lambda: NOW)
+    line = MockTelephony(steps=steps, outage=outage)
+    stt, tts = get_speech()
+    res = await run_call(engine=eng, line=line, stt=stt, tts=tts, booker=FakeBooker(), to_e164="",
+                         call_ref="in", max_call_seconds=480, leave_voicemail=False, handover_number=None,
+                         is_mobile=True, recorded=recording, clock=lambda: NOW, inbound=True)
+    return eng, line, res
+
+
+async def test_inbound_call_is_answered_not_dialled_and_discloses_ai():
+    eng, line, res = await _inbound([Say("We run a small restaurant in Pinetown"), Say("that's all, thanks bye")], recording=True)
+    assert line.dialled == []                                   # no outbound call placed
+    assert res.dial_status == "ANSWERED" and res.ai_disclosed
+    first = mia_lines(res)[0]
+    assert "AI assistant" in first and "NextGen Intelligence" in first and "recorded" in first
+    assert "ask for a person" in first
+    assert "calling because" not in first                       # never claims a reason it rang them
+    for text in mia_lines(res):
+        assert not PRICE_FIGURE.search(text), text
+
+
+async def test_inbound_outage_never_speaks():
+    _, line, res = await _inbound([Say("hello")], outage=True)
+    assert res.outcome == "PROVIDER_ERROR" and line.played == [] and res.transcript == []
