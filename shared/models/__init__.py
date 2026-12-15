@@ -36,6 +36,21 @@ from shared.models.stocktake import StocktakeLine, StocktakeSession
 from shared.models.till import TillSession
 from shared.models.usage_alert import UsageAlert
 from shared.models.marketing_enquiry import MarketingEnquiry, MarketingEnquiryEvent
+from shared.models.sales_assistant import (
+    SalesAppointment,
+    SalesCalendarBlock,
+    SalesCall,
+    SalesCampaign,
+    SalesCampaignLead,
+    SalesConsentRecord,
+    SalesLead,
+    SalesLeadNote,
+    SalesPreparedMessage,
+    SalesQualification,
+    SalesRepWorkingHours,
+    SalesSettings,
+    SalesSuppression,
+)
 from shared.models.user import AdminRefreshToken, BusinessUser, RefreshToken
 from shared.models.wastage import WastageEntry
 from shared.models.whatsapp_connection import WhatsAppConnection

@@ -48,7 +48,10 @@ def get_engine():
 def get_session_factory():
     global _session_factory
     if _session_factory is None:
-        _session_factory = async_sessionmaker(bind=get_engine(), class_=AsyncSession, expire_on_commit=False)
+        # autoflush=False matches production (backend/app/db/session.py); ported from the release candidate.
+        _session_factory = async_sessionmaker(
+            bind=get_engine(), class_=AsyncSession, expire_on_commit=False, autoflush=False
+        )
     return _session_factory
 
 

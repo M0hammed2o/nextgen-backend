@@ -1,0 +1,17 @@
+Mia cost model (simulation; costs ESTIMATED from vendor list prices; funnel ASSUMED)
+FX assumption: R17 = $1. Prices exclude VAT, hosting and engineering time.
+
+Measured simulated call shapes (averages):
+  conversation (all answered-by-person outcomes): 77s connected, 891 TTS chars, ~4 turns
+  demo confirmed: 128s connected, 1503 TTS chars, ~8 turns
+
+Assumed funnel: {"no_answer_or_busy": 0.35, "voicemail": 0.2, "conversation": 0.45, "of_conversations_interested": 0.35, "of_conversations_demo_confirmed": 0.15}
+
+profile                            per conv min  per attempt  per conversation  per interested   per demo
+twilio_deepgram_azure_mini                R1.13        R1.23             R2.72           R7.78     R18.16
+twilio_azure_en_za_mini                   R1.34        R1.35             R3.01           R8.59     R20.04
+sa_sip_deepgram_azure_mini                R0.73        R0.49             R1.08           R3.09      R7.21
+twilio_bundled_voice_agent                R2.29        R1.92             R4.27          R12.19     R28.44
+
+Monthly illustration (recommended profile, 400 dial attempts/month):
+  usage ~R490; + fixed: Twilio ZA local number $1.50 (R25.50); hosting for a media bridge not included (Unknown until chosen).
