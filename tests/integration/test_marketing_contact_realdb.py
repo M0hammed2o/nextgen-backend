@@ -190,6 +190,47 @@ async def test_concurrent_email_sweeps_send_each_email_once(db, clean):
     assert len(sent) == 6 and len(set(sent)) == 6  # 3 enquiries x (ack + notify), no duplicates
 
 
+async def test_crash_after_provider_accepts_is_retried_after_the_lease_with_the_same_message_id(db, clean):
+    """A worker dies after SMTP accepted the founder notification but before the commit. Nothing is
+    re-sent while the lease runs; afterwards the same email is re-sent with the SAME Message-ID
+    (at-least-once; receivers can collapse it). The other email is unaffected."""
+    import types
+    from datetime import timedelta
+    row, _ = await store_enquiry(db, ContactSubmission.model_validate(payload()), ip_hash="", user_agent="")
+    rid = row.id
+    settings = types.SimpleNamespace(
+        MIA_SMTP_HOST="h", MIA_SMTP_PORT=465, MIA_SMTP_USERNAME="u", MIA_SMTP_PASSWORD="p",
+        MIA_FROM_ADDRESS="mia@nextgenintelligence.co.za", MIA_FROM_NAME="Mia", MARKETING_CONTACT_NOTIFY_TO="info@nextgenintelligence.co.za",
+    )
+    accepted = []
+
+    class WorkerDied(BaseException):
+        pass
+
+    async def accepts_then_dies(_s, msg):
+        accepted.append(msg["Message-ID"])
+        raise WorkerDied()      # provider has the message; our process dies before committing
+
+    t0 = datetime.now(timezone.utc)
+    async with get_session_factory()() as s:
+        with pytest.raises(WorkerDied):
+            await mailer.send_due(s, settings, now=t0, sender=accepts_then_dies)
+    ok = []
+
+    async def sender(_s, msg):
+        ok.append(msg["Message-ID"])
+
+    async with get_session_factory()() as s:   # restarted worker, inside the lease: nothing
+        await mailer.send_due(s, settings, now=t0 + timedelta(minutes=5), sender=sender)
+    assert ok == []
+    async with get_session_factory()() as s:   # after the lease: re-sent once, same Message-ID
+        await mailer.send_due(s, settings, now=t0 + mailer.LEASE + timedelta(seconds=1), sender=sender)
+    assert ok[0] == accepted[0] and len(ok) == 2
+    async with get_session_factory()() as s:
+        fresh = await s.get(MarketingEnquiry, rid)
+        assert fresh.ack_status == fresh.notify_status == "sent"
+
+
 # ── isolation from the Supabase REST roles ───────────────────────────────
 
 async def test_rls_enabled_and_api_roles_have_no_access(db):

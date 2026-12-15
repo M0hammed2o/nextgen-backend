@@ -191,7 +191,46 @@ async def test_send_due_marks_sent():
     e = _enquiry()
     db = _FakeDB([e])
     assert await mailer.send_due(db, _settings(), sender=sender) == 1
-    assert e.ack_status == e.notify_status == "sent" and len(sent) == 2 and db.commits == 1
+    # claim (lease) commit + one commit per accepted email: a crash can only duplicate the email in flight
+    assert e.ack_status == e.notify_status == "sent" and len(sent) == 2 and db.commits == 3
+
+
+async def test_lease_is_committed_before_any_email_is_sent():
+    db = _FakeDB([_enquiry()])
+    seen = []
+
+    async def sender(_s, _m):
+        seen.append(db.commits)
+
+    now = datetime.now(timezone.utc)
+    await mailer.send_due(db, _settings(), now=now, sender=sender)
+    assert seen[0] == 1  # the lease commit happened before the first SMTP call
+
+
+async def test_message_id_is_stable_across_retries():
+    ids = []
+
+    async def broken(_s, msg):
+        ids.append(msg["Message-ID"])
+        raise ConnectionError()
+
+    e = _enquiry()
+    await mailer.send_due(_FakeDB([e]), _settings(), sender=broken)
+    e.next_email_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    await mailer.send_due(_FakeDB([e]), _settings(), sender=broken)
+    assert len(ids) == 4 and ids[0] == ids[2] and ids[1] == ids[3] and ids[0] != ids[1]
+    assert ids[0] == f"<enquiry-{e.id}-notify@nextgenintelligence.co.za>"
+
+
+async def test_run_stops_claiming_work_after_its_time_budget():
+    rows = [_enquiry(), _enquiry()]
+    ticks = iter([0, 0, mailer.RUN_BUDGET_SECONDS + 1])
+
+    async def sender(_s, _m):
+        pass
+
+    n = await mailer.send_due(_FakeDB(rows), _settings(), sender=sender, clock=lambda: next(ticks))
+    assert n == 1 and rows[0].ack_status == "sent" and rows[1].ack_status == "pending"
 
 
 async def test_send_due_retries_then_fails_visibly():
