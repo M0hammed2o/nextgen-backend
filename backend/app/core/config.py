@@ -158,6 +158,20 @@ class Settings(BaseSettings):
     MIA_SMTP_PASSWORD: str = ""
     MIA_FROM_ADDRESS: str = "mia@nextgenintelligence.co.za"
     MIA_FROM_NAME: str = "Mia, NextGen Intelligence AI assistant"
+    # Mia email management (admin_api/app/sales/mail). Off by default. MIA_EMAIL_ENABLED lets the worker run the
+    # cycle; MIA_EMAIL_LIVE switches from the simulated mailbox/sender to real IMAP/SMTP (needs the owner's approval
+    # and the mailbox password). Replies are drafts a person approves unless the category is listed in
+    # MIA_AUTO_SEND_CATEGORIES (empty = nothing is sent without approval).
+    MIA_EMAIL_ENABLED: bool = False
+    MIA_EMAIL_LIVE: bool = False
+    MIA_IMAP_HOST: str = "imap.migadu.com"
+    MIA_IMAP_PORT: int = 993
+    MIA_IMAP_USERNAME: str = ""
+    MIA_IMAP_PASSWORD: str = ""
+    MIA_AUTO_SEND_CATEGORIES: str = ""
+    MIA_FOLLOW_UP_DAYS: int = 3
+    MIA_DAILY_SUMMARY_HOUR: int = 7
+    MIA_CONSULTATION_REP_ID: str = ""
 
     # ── NextGen internal AI sales assistant "Mia" (docs/SALES_ASSISTANT.md) ─
     # OFF by default: every /admin/sales-assistant route answers 404 until on.

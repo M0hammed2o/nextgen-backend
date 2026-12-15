@@ -163,6 +163,7 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 from admin_api.app.api.v1.routes_admin_users import router as admin_admin_users_router
 from admin_api.app.api.v1.routes_ai_emails import router as admin_ai_emails_router
 from admin_api.app.api.v1.routes_sales_assistant import router as admin_sales_assistant_router
+from admin_api.app.api.v1.routes_mia_mail import router as admin_mia_mail_router
 from admin_api.app.api.v1.routes_auth import router as admin_auth_router
 from admin_api.app.api.v1.routes_businesses import router as admin_biz_router
 from admin_api.app.api.v1.routes_commercial import router as admin_commercial_router
@@ -176,6 +177,7 @@ app.include_router(admin_commercial_router, prefix=PREFIX)
 app.include_router(admin_usage_router, prefix=PREFIX)
 app.include_router(admin_ai_emails_router, prefix=PREFIX)
 app.include_router(admin_sales_assistant_router, prefix=PREFIX)
+app.include_router(admin_mia_mail_router, prefix=PREFIX)
 app.include_router(admin_admin_users_router, prefix=PREFIX)
 
 

@@ -93,6 +93,7 @@ SUPPRESSION_REASONS = (
     "ERASURE_REQUEST",
     "REFUSED_ON_CALL",     # "not interested": a refusal kept so the person is never called again (Guidance Note 7.3.5)
     "NCC_REGISTRY",        # imported from a National Consumer Commission opt-out registry file (file upload only)
+    "HARD_BOUNCE",         # e-mail permanently undeliverable (5.x.x delivery report); never e-mailed again (0058f)
 )
 CAMPAIGN_STATUSES = ("DRAFT", "ACTIVE", "PAUSED", "COMPLETED", "CANCELLED")
 CAMPAIGN_LEAD_STATUSES = ("QUEUED", "DONE", "SKIPPED_INELIGIBLE", "REMOVED")

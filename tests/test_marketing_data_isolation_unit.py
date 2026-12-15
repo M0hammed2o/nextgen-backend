@@ -12,6 +12,7 @@ ALLOWED = {
     "backend/app/marketing/contact.py",
     "backend/app/marketing/mailer.py",
     "backend/app/worker.py",  # send_due_marketing_enquiry_emails sweep only
+    "shared/models/mia_email.py",  # platform-plane Mia thread links back to the enquiry it continues (FK only)
     "shared/models/__init__.py",
     "shared/models/marketing_enquiry.py",
 }
