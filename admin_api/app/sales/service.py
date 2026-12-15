@@ -770,6 +770,8 @@ async def get_campaign(db: AsyncSession, cid: uuid.UUID, *, for_update: bool = F
 
 
 async def add_campaign_leads(db: AsyncSession, c: SalesCampaign, lead_ids: list[uuid.UUID], actor, now: datetime) -> dict:
+    if c.channel == "EMAIL":
+        raise AppError("EMAIL_CAMPAIGN", "Use the Mia e-mail campaign tools for this campaign", 422)
     if c.status in ("COMPLETED", "CANCELLED"):
         raise AppError("CAMPAIGN_CLOSED", "This campaign is closed", 409)
     st = await compliance.get_settings_row(db)
@@ -1241,6 +1243,8 @@ async def run_campaign_batch(db: AsyncSession, c: SalesCampaign, *, actor, limit
                              persona_overrides: dict[str, str] | None = None, calendar_name: str | None = None) -> dict:
     """Process up to `limit` queued leads. A lead that is temporarily ineligible
     (hours, gap, caps) stays QUEUED; a permanently ineligible one is skipped."""
+    if c.channel == "EMAIL":
+        raise AppError("EMAIL_CAMPAIGN", "E-mail campaigns are sent by Mia's e-mail cycle, not the call runner", 422)
     if c.status != "ACTIVE":
         raise AppError("CAMPAIGN_NOT_ACTIVE", "Start or resume the campaign first", 409)
     queued = (await db.execute(select(SalesCampaignLead).where(

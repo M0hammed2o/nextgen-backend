@@ -487,6 +487,9 @@ async def maybe_daily_summary(db: AsyncSession, settings, now: datetime, simulat
 async def run_cycle(db: AsyncSession, settings, mailbox: Mailbox, sender: Sender, now: datetime | None = None,
                     model: ModelClassifier | None = None) -> dict:
     now = now or datetime.now(timezone.utc)
+    if model is None:
+        from admin_api.app.sales import ai
+        model = ai.classifier(db, settings)       # None unless MIA_LLM_PROVIDER is configured: rules only
     received = await ingest(db, settings, mailbox, now, model=model)
     summary = await maybe_daily_summary(db, settings, now, mailbox.simulated)
     from admin_api.app.sales import campaign_mail

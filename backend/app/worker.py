@@ -753,6 +753,31 @@ async def run_mia_email_cycle(ctx) -> None:
         logger.exception("mia email cycle failed")
 
 
+async def run_mia_research(ctx) -> None:
+    """Mia's scheduled lead research (admin_api/app/sales/research.py), once a day at 03:15 SAST. No-op unless
+    SALES_ASSISTANT_ENABLED; then it only works if the owner switched research on (mia_controls) and within the
+    research budget. Simulated source unless MIA_RESEARCH_LIVE. Hard deadline like the e-mail jobs."""
+    settings = get_settings()
+    if not settings.SALES_ASSISTANT_ENABLED:
+        return
+    from admin_api.app.sales import research
+    from backend.app.db.session import async_session_factory
+    from backend.app.marketing.mailer import HARD_DEADLINE_SECONDS
+
+    async def _run():
+        async with async_session_factory() as db:
+            r = await research.run(db, settings, datetime.now(timezone.utc))
+            await db.commit()
+            return r.status, r.created, r.requests_used
+
+    try:
+        logger.info("mia research: %s", await asyncio.wait_for(_run(), HARD_DEADLINE_SECONDS))
+    except asyncio.TimeoutError:
+        logger.warning("mia research hit its hard deadline; the transaction was rolled back")
+    except Exception:
+        logger.exception("mia research failed")
+
+
 class WorkerSettings:
     """
     ARQ worker configuration.
@@ -780,6 +805,7 @@ class WorkerSettings:
         # Website contact form emails — every minute (no-op unless enabled + SMTP configured).
         cron(send_due_marketing_enquiry_emails, second=15, run_at_startup=False, timeout=60),
         cron(run_mia_email_cycle, minute=set(range(1, 60, 2)), second=40, run_at_startup=False, timeout=60),
+        cron(run_mia_research, hour=1, minute=15, second=0, run_at_startup=False, timeout=60),   # 03:15 SAST
         # Deliver pending outbox messages — every 5 seconds.
         cron(
             run_outbox_batch,

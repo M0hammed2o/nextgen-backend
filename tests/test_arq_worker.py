@@ -393,10 +393,12 @@ class TestWorkerSettings:
         name below).
         """
         # And (2026-12-15, Mia email management) run_mia_email_cycle, a no-op unless MIA_EMAIL_ENABLED.
-        assert len(WorkerSettings.cron_jobs) == 11
+        # And (2026-12-15) run_mia_research, daily 03:15 SAST, a no-op unless SALES_ASSISTANT_ENABLED + research switched on.
+        assert len(WorkerSettings.cron_jobs) == 12
         names = {c.name for c in WorkerSettings.cron_jobs}
         assert "cron:send_due_marketing_enquiry_emails" in names
         assert "cron:run_mia_email_cycle" in names
+        assert "cron:run_mia_research" in names
         assert "cron:run_outbox_batch" in names
         assert "cron:cancel_stale_delivery_fee_orders" in names
         assert "cron:cancel_unpaid_orders" in names

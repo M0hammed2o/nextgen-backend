@@ -26,7 +26,7 @@ NO_REPLY = {"UNSUBSCRIBE", "BOUNCE", "AUTO_REPLY", "SPAM"}
 _R = lambda p: re.compile(p, re.I)  # noqa: E731
 RULES: list[tuple[str, re.Pattern]] = [
     ("UNSUBSCRIBE", _R(r"^\s*(stop|unsubscribe|remove me|opt[ -]?out)\b|\b(unsubscribe|remove me from|take me off|stop (emailing|contacting|sending)|do not (email|contact)|don'?t (email|contact) me|opt[ -]?out)\b")),
-    ("LEGAL", _R(r"\b(attorney|lawyer|legal action|lawsuit|summons|POPIA|information regulator|section \d+|data subject|access request|PAIA|breach|tribunal|letter of demand|cease and desist)\b")),
+    ("LEGAL", _R(r"\b(attorney|lawyer|legal action|lawsuit|summons|POPIA|information regulator|section \d+|data subject|access request|PAIA|breach|tribunal|letter of demand|cease and desist|contract|agreement|terms and conditions|NDA|non-disclosure|SLA|service level|purchase order|liability|indemnit\w*|warrant(y|ies))\b")),
     ("COMPLAINT", _R(r"\b(complain(t|ing)?|unacceptable|disappointed|terrible|worst|refund|scam|spam(med|ming)? me|harass)")),
     ("MEETING_RESCHEDULE", _R(r"\b(reschedul\w*|postpone|move (our|the) (meeting|call|consultation)|cancel (our|the|my) (meeting|call|consultation|appointment)|can'?t make (it|the))\b")),
     ("CONSULTATION_REQUEST", _R(r"\b(consultation|book (a|an) (call|meeting|demo)|schedule (a|an) (call|meeting|demo)|set up (a|an) (call|meeting)|demo|meet(ing)?\b.{0,30}\b(you|your team)|available to (talk|meet)|when can we (talk|meet))")),
