@@ -19,10 +19,10 @@ realtime publication, storage.objects RLS state and policy count.
 
 Apply: RLS on every non-extension table; REVOKE ALL on tables/views/matviews/sequences, and EXECUTE on functions,
 from anon/authenticated; revoke their default privileges.
-Function EXECUTE via PUBLIC is revoked only with the explicit opt-in (REVOKE_PUBLIC_EXECUTE_SQL after P3); that
-step is NOT reversed by rollback.
-Rollback: disable RLS on exactly the tables in the apply manifest. Grants are NOT restored - re-exposing data
-is not a rollback step; if a real dependency appears, grant that single object deliberately.
+Function EXECUTE via PUBLIC is revoked only with the explicit opt-in (REVOKE_PUBLIC_EXECUTE_SQL after P3).
+Rollback (manifest v2, below): every privilege apply removed - including PUBLIC EXECUTE and default privileges - is
+recorded with its restoring statement; rollback replays exactly those, verifies the touched objects match the
+before-apply snapshot, and never re-opens the migration-hardened tables. `--rls-only` keeps grants revoked.
 """
 from __future__ import annotations
 
@@ -216,3 +216,123 @@ BEGIN
   END LOOP;
 END $$;
 """
+
+
+# ── Privilege snapshot, diff and exact restoration (owner request 2026-12-15) ────────────────────────────────────
+# `apply` snapshots EVERY privilege it could touch before and after, inside its transaction. The difference is
+# exactly what it changed; each removed privilege is written to the manifest WITH the statement that restores it.
+# `rollback` replays only those statements (never on OWN_HARDENING tables), then re-snapshots and refuses to commit
+# unless the touched objects match the "before" snapshot again - so it restores the original access and cannot
+# open anything that was not open before apply.
+#
+# Recorded (public schema, non-extension objects; every grantee, including PUBLIC):
+#   rel   - table/partitioned/view/matview/foreign-table/sequence privileges (relacl, or the owner default)
+#   col   - column privileges (attacl)
+#   fn    - function/procedure EXECUTE (proacl, or the default, which includes PUBLIC)
+#   dacl  - default privileges (pg_default_acl, global and IN SCHEMA public), and the implicit global function
+#           default (EXECUTE to PUBLIC) of the applying role, which becomes explicit when revoked
+#   rls   - RLS enabled/forced per table
+#   member- role memberships involving anon/authenticated (inherited privileges), informational: never changed
+SNAPSHOT_SQL = f"""
+SELECT json_build_object(
+ 'rel', (SELECT coalesce(json_agg(json_build_array(c.relkind::text, c.relname, coalesce(a.grantee::regrole::text, 'PUBLIC'),
+                a.privilege_type, a.is_grantable) ORDER BY 1), '[]'::json)
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace,
+              aclexplode(coalesce(c.relacl, acldefault(CASE WHEN c.relkind = 'S' THEN 's' ELSE 'r' END::"char", c.relowner))) a
+         WHERE n.nspname = 'public' AND c.relkind IN ('r','p','v','m','f','S') AND {_NOT_EXT}
+           AND a.grantee <> c.relowner),
+ 'col', (SELECT coalesce(json_agg(json_build_array(c.relname, att.attname, coalesce(a.grantee::regrole::text, 'PUBLIC'),
+                a.privilege_type, a.is_grantable)), '[]'::json)
+         FROM pg_attribute att JOIN pg_class c ON c.oid = att.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace,
+              aclexplode(att.attacl) a
+         WHERE n.nspname = 'public' AND att.attacl IS NOT NULL AND att.attnum > 0 AND NOT att.attisdropped AND {_NOT_EXT}),
+ 'fn', (SELECT coalesce(json_agg(json_build_array(p.oid::regprocedure::text, CASE WHEN a.grantee = 0 THEN 'PUBLIC'
+                ELSE a.grantee::regrole::text END, a.privilege_type, a.is_grantable)), '[]'::json)
+         FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace,
+              aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+         WHERE n.nspname = 'public' AND p.prokind IN ('f','p') AND a.grantee <> p.proowner
+           AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')),
+ 'dacl', (SELECT coalesce(json_agg(x), '[]'::json) FROM (
+           SELECT json_build_array(d.defaclrole::regrole::text, CASE WHEN d.defaclnamespace = 0 THEN '' ELSE 'public' END,
+                  d.defaclobjtype::text, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END,
+                  a.privilege_type, a.is_grantable) AS x
+             FROM pg_default_acl d, aclexplode(d.defaclacl) a
+            WHERE (d.defaclnamespace = 0 OR d.defaclnamespace = 'public'::regnamespace) AND a.grantee <> d.defaclrole
+           UNION ALL
+           SELECT json_build_array(current_user::text, '', 'f', 'PUBLIC', 'EXECUTE', false)
+            WHERE NOT EXISTS (SELECT 1 FROM pg_default_acl d WHERE d.defaclrole = current_user::regrole
+                                AND d.defaclnamespace = 0 AND d.defaclobjtype = 'f')) s),
+ 'rls', (SELECT coalesce(json_object_agg(c.relname, json_build_array(c.relrowsecurity, c.relforcerowsecurity)), '{{}}'::json)
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public' AND c.relkind IN ('r','p') AND {_NOT_EXT}),
+ 'member', (SELECT coalesce(json_agg(json_build_array(m.member::regrole::text, m.roleid::regrole::text, r.rolinherit)), '[]'::json)
+         FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member
+         WHERE m.roleid::regrole::text IN ('anon', 'authenticated') OR m.member::regrole::text IN ('anon', 'authenticated'))
+)"""
+
+_OBJ = {"r": "TABLE", "p": "TABLE", "v": "TABLE", "m": "TABLE", "f": "TABLE", "S": "SEQUENCE"}
+_DOBJ = {"r": "TABLES", "S": "SEQUENCES", "f": "FUNCTIONS", "T": "TYPES", "n": "SCHEMAS"}
+
+
+def _q(ident: str) -> str:
+    return '"' + ident.replace('"', '""') + '"'
+
+
+def _grantee(g: str) -> str:
+    return "PUBLIC" if g == "PUBLIC" else _q(g)
+
+
+def _tuples(snap: dict, key: str) -> set[tuple]:
+    return {tuple(x) for x in snap.get(key) or []}
+
+
+def diff(before: dict, after: dict) -> dict:
+    """What `apply` changed, each with its exact restoring statement."""
+    changes = []
+    for kind, name, grantee, priv, grantable in sorted(_tuples(before, "rel") - _tuples(after, "rel")):
+        sql = f"GRANT {priv} ON {_OBJ[kind]} public.{_q(name)} TO {_grantee(grantee)}" + (" WITH GRANT OPTION" if grantable else "")
+        changes.append({"type": "rel", "object": name, "relkind": kind, "grantee": grantee, "privilege": priv, "restore": sql})
+    for name, col, grantee, priv, grantable in sorted(_tuples(before, "col") - _tuples(after, "col")):
+        sql = f"GRANT {priv} ({_q(col)}) ON TABLE public.{_q(name)} TO {_grantee(grantee)}" + (" WITH GRANT OPTION" if grantable else "")
+        changes.append({"type": "col", "object": name, "column": col, "grantee": grantee, "privilege": priv, "restore": sql})
+    for sig, grantee, priv, grantable in sorted(_tuples(before, "fn") - _tuples(after, "fn")):
+        sql = f"GRANT {priv} ON FUNCTION public.{sig.removeprefix('public.')} TO {_grantee(grantee)}" + (" WITH GRANT OPTION" if grantable else "")
+        changes.append({"type": "fn", "object": sig, "grantee": grantee, "privilege": priv, "restore": sql})
+    for role, schema, objtype, grantee, priv, grantable in sorted(_tuples(before, "dacl") - _tuples(after, "dacl")):
+        scope = " IN SCHEMA public" if schema else ""
+        sql = (f"ALTER DEFAULT PRIVILEGES FOR ROLE {_q(role)}{scope} GRANT {priv} ON {_DOBJ[objtype]} TO {_grantee(grantee)}"
+               + (" WITH GRANT OPTION" if grantable else ""))
+        changes.append({"type": "dacl", "object": f"{role}/{schema or 'global'}/{objtype}", "grantee": grantee, "privilege": priv,
+                        "restore": sql})
+    b, a = before.get("rls") or {}, after.get("rls") or {}
+    for t in sorted(b):
+        if t in a and b[t][0] is False and a[t][0] is True:
+            changes.append({"type": "rls", "object": t, "restore": f"ALTER TABLE public.{_q(t)} DISABLE ROW LEVEL SECURITY"})
+    return {"changes": changes}
+
+
+def restore_statements(manifest: dict) -> list[str]:
+    """Statements that undo `apply`, skipping the tables hardened by migrations (contact form, Mia, sales)."""
+    out = []
+    for ch in manifest.get("changes") or []:
+        if ch["type"] in ("rel", "col", "rls") and ch["object"] in OWN_HARDENING:
+            continue
+        out.append(ch["restore"])
+    return out
+
+
+def residual(before: dict, now: dict, manifest: dict) -> list[str]:
+    """After rollback: touched objects whose privileges/RLS differ from the before-apply snapshot (must be empty)."""
+    touched = {(c["type"], c["object"]) for c in manifest.get("changes") or []
+               if not (c["type"] in ("rel", "col", "rls") and c["object"] in OWN_HARDENING)}
+    problems = []
+    keyed = {"rel": lambda t: ("rel", t[1]), "col": lambda t: ("col", t[0]), "fn": lambda t: ("fn", t[0]),
+             "dacl": lambda t: ("dacl", f"{t[0]}/{t[1] or 'global'}/{t[2]}")}
+    for key, k in keyed.items():
+        b = {t for t in _tuples(before, key) if k(t) in touched}
+        n = {t for t in _tuples(now, key) if k(t) in touched}
+        problems += [f"missing {key} {t}" for t in sorted(b - n)] + [f"extra {key} {t}" for t in sorted(n - b)]
+    for t in [o for typ, o in touched if typ == "rls"]:
+        if (before.get("rls") or {}).get(t) != (now.get("rls") or {}).get(t):
+            problems.append(f"rls {t}: {(before.get('rls') or {}).get(t)} -> {(now.get('rls') or {}).get(t)}")
+    return problems

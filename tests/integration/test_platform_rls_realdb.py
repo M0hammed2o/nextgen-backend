@@ -129,3 +129,88 @@ async def test_rollback_disables_platform_rls_but_keeps_mia_and_contact_tables(d
         assert rows["sales_leads"] and rows["mia_email_outbox"] and rows["marketing_enquiries"]
     finally:
         await db.rollback()
+
+
+# ── privilege snapshot, exact restoration (owner request 2026-12-15) ──────────────────────────────────────────
+
+async def _snap(db):
+    import json
+    v = (await db.execute(text(pr.SNAPSHOT_SQL))).scalar_one()
+    return v if isinstance(v, dict) else json.loads(v)
+
+
+async def test_rollback_restores_exactly_the_recorded_privileges_and_nothing_else(db):
+    roles = await _roles(db)
+    if not roles:
+        pytest.skip("no Supabase API roles in this database")
+    try:
+        await db.execute(text("create sequence public.zz_seq"))
+        await db.execute(text("create function public.zz_rpc(x int) returns int language sql as 'select x'"))
+        await db.execute(text("create view public.zz_view as select 1 as x"))
+        await db.execute(text("create table public.zz_cols (a int, b int)"))
+        await db.execute(text("revoke all on public.zz_cols from anon"))
+        await db.execute(text("grant select (a) on public.zz_cols to anon"))           # a column-level grant
+        before = await _snap(db)
+        await _apply(db, revoke_public=True)
+        after = await _snap(db)
+        m = pr.diff(before, after)
+        types = {c["type"] for c in m["changes"]}
+        assert {"rel", "col", "fn", "dacl", "rls"} <= types
+        assert all(c["restore"].startswith(("GRANT ", "ALTER DEFAULT PRIVILEGES", "ALTER TABLE")) for c in m["changes"])
+        assert any(c["type"] == "rel" and c["relkind"] == "S" and c["object"] == "zz_seq" for c in m["changes"])
+        assert any(c["type"] == "fn" and c["grantee"] == "PUBLIC" for c in m["changes"])
+        assert any(c["type"] == "dacl" and c["grantee"] == "PUBLIC" and "FUNCTIONS" in c["restore"] for c in m["changes"])
+        # a table created while hardened must NOT be opened by rollback (it had no grants before apply)
+        await db.execute(text("create table public.zz_later (id int)"))
+        for s in pr.restore_statements(m | {"kind": "applied"}):
+            await db.execute(text(s))
+        now = await _snap(db)
+        assert pr.residual(before, now, m) == []
+        for r in roles:
+            assert (await db.execute(text("select has_table_privilege(:r, 'public.zz_later', 'SELECT')"), {"r": r})).scalar_one() is False
+        assert (await db.execute(text("select has_column_privilege('anon', 'public.zz_cols', 'a', 'SELECT')"))).scalar_one() is True
+        assert (await db.execute(text("select has_column_privilege('anon', 'public.zz_cols', 'b', 'SELECT')"))).scalar_one() is False
+        assert (await db.execute(text("select has_function_privilege('anon', 'public.zz_rpc(integer)', 'EXECUTE')"))).scalar_one() is True
+        # Mia / contact tables keep their migration hardening
+        for t in ("mia_email_threads", "marketing_enquiries", "sales_leads"):
+            assert (await db.execute(text("select relrowsecurity from pg_class where oid = to_regclass(:t)"), {"t": f"public.{t}"})).scalar_one()
+            for r in roles:
+                assert (await db.execute(text("select has_table_privilege(:r, :t, 'SELECT')"), {"r": r, "t": f"public.{t}"})).scalar_one() is False
+    finally:
+        await db.rollback()
+
+
+def test_a_tampered_manifest_cannot_open_migration_hardened_tables():
+    m = {"kind": "applied", "changes": [
+        {"type": "rel", "object": "mia_email_messages", "restore": 'GRANT SELECT ON TABLE public."mia_email_messages" TO "anon"'},
+        {"type": "rls", "object": "marketing_enquiries", "restore": 'ALTER TABLE public."marketing_enquiries" DISABLE ROW LEVEL SECURITY'},
+        {"type": "rel", "object": "businesses", "restore": 'GRANT SELECT ON TABLE public."businesses" TO "anon"'}]}
+    assert pr.restore_statements(m) == ['GRANT SELECT ON TABLE public."businesses" TO "anon"']
+
+
+def test_residual_reports_a_privilege_that_rollback_failed_to_restore():
+    before = {"rel": [["r", "t1", "anon", "SELECT", False]], "rls": {"t1": [False, False]}}
+    m = {"changes": [{"type": "rel", "object": "t1"}, {"type": "rls", "object": "t1"}]}
+    now = {"rel": [["r", "t1", "anon", "INSERT", False]], "rls": {"t1": [True, False]}}
+    problems = pr.residual(before, now, m)
+    assert any("missing rel" in p for p in problems) and any("extra rel" in p for p in problems) and any(p.startswith("rls t1") for p in problems)
+
+
+async def test_cli_dry_run_changes_nothing_and_its_manifest_cannot_be_rolled_back(db, tmp_path, monkeypatch):
+    import importlib.util, json, os
+    if not await _roles(db):
+        pytest.skip("no Supabase API roles in this database")
+    spec = importlib.util.spec_from_file_location("prh", "scripts/platform_rls_hardening.py")
+    prh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(prh)
+    await db.commit()
+    before = (await db.execute(text(pr.AUDIT_QUERIES["api_readable_relations"]))).scalar_one()
+    await db.commit()
+    plan = tmp_path / "plan.json"
+    assert await prh.run(["apply", "--dry-run", "--manifest", str(plan)]) == 0
+    data = json.loads(plan.read_text())
+    assert data["kind"] == "dry-run" and data["changes"] and data["before"]["rel"]
+    assert (await db.execute(text(pr.AUDIT_QUERIES["api_readable_relations"]))).scalar_one() == before   # nothing committed
+    await db.commit()
+    assert await prh.run(["rollback", "--confirm", "--manifest", str(plan)]) == 2
+    assert await prh.run(["apply", "--manifest", str(plan)]) == 2                                      # no --confirm
