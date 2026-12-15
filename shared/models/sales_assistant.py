@@ -382,9 +382,7 @@ class SalesCampaignLead(Base, UUIDPrimaryKeyMixin):
 class SalesCall(Base, UUIDPrimaryKeyMixin):
     __tablename__ = "sales_calls"
     __table_args__ = (
-        # 0058h: LIVE only for an EMAIL campaign with a recorded authorisation of the exact copy (campaign_mail.py).
-        CheckConstraint("mode = 'SIMULATION' OR (mode = 'LIVE' AND channel = 'EMAIL' AND live_authorised_by_admin_user_id IS NOT NULL "
-                        "AND live_authorised_at IS NOT NULL AND live_copy_sha256 IS NOT NULL)", name="mode_gate"),
+        CheckConstraint("mode = 'SIMULATION'", name="simulation_only"),
         CheckConstraint(_in("status", CALL_STATUSES), name="status"),
         CheckConstraint(f"outcome IS NULL OR {_in('outcome', CALL_OUTCOMES)}", name="outcome"),
         CheckConstraint(_in("review_status", REVIEW_STATUSES), name="review_status"),
