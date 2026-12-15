@@ -180,8 +180,20 @@ async def _handle_bounce(db: AsyncSession, p: ParsedEmail, now: datetime) -> str
     return "bounce"
 
 
+async def _history(db: AsyncSession, thread_id: uuid.UUID, exclude_message_id: str, limit: int = 6) -> list[str]:
+    """Earlier messages of this conversation, oldest first, for the model's context (decrypted; never logged)."""
+    rows = (await db.execute(select(MiaEmailMessage).where(MiaEmailMessage.thread_id == thread_id,
+                                                            MiaEmailMessage.message_id != exclude_message_id)
+                             .order_by(MiaEmailMessage.received_at.desc()).limit(limit))).scalars().all()
+    out = []
+    for m in reversed(rows):
+        who = "Customer" if m.direction == "IN" else "NextGen"
+        out.append(f"{who}: {(identity.dec(m.body_enc) or '')[:1200]}")
+    return out
+
+
 async def ingest_one(db: AsyncSession, settings, raw: bytes, uid: int | None, now: datetime, *, model: ModelClassifier | None,
-                     simulated: bool) -> str:
+                     simulated: bool, drafter=None) -> str:
     p = parse(raw, now=now)
     if (await db.execute(select(MiaEmailMessage.id).where(MiaEmailMessage.message_id == p.message_id))).scalar_one_or_none():
         return "duplicate"
@@ -255,13 +267,23 @@ async def ingest_one(db: AsyncSession, settings, raw: bytes, uid: int | None, no
                   "Proposed times: " + (", ".join(respond._when(s) for s in slots) if slots else "none (no rep calendar configured)"),
                   "", "Message (untrusted, as received):", p.new_text[:3000]], now, simulated)
     body, product_key = respond.draft(c.category, name=p.from_name, text=p.new_text, prior_outbound=prior_out, slots=slots)
+    ai_meta = None
+    if drafter is not None and not c.injection_flags:
+        history = await _history(db, thread.id, p.message_id)
+        got = await drafter.draft(category=c.category, name=p.from_name, text=p.new_text, history=history,
+                                  product_key=product_key, to=p.from_addr or "", tail=respond.tail_lines(c.category, slots=slots))
+        if got is not None:
+            body, ai_meta = got
+            audit(db, None, "mail.ai_drafted", "mia_email_thread", thread.id,
+                  {"sources": ai_meta["sources"], "needs_human": ai_meta["needs_human"], "reason": ai_meta["reason"]})
     from admin_api.app.sales import controls
     decision = await controls.auto_send_decision(
         db, settings, category=c.category, confidence=c.confidence, injection_flags=c.injection_flags,
         guard_flags=outbound_flags(body, counterparty=p.from_addr or "", product_key=product_key), suppressed=on_list, now=now)
-    auto = decision.auto
+    auto = decision.auto and ai_meta is None          # a model-written draft is ALWAYS reviewed by a person
     if not auto:
-        audit(db, None, "mail.held_for_review", "mia_email_thread", thread.id, {"why": decision.reasons[:6]})
+        why = decision.reasons[:6] + (["model-written draft: a person must review it"] if ai_meta else [])
+        audit(db, None, "mail.held_for_review", "mia_email_thread", thread.id, {"why": why})
     queue(db, settings, kind="REPLY", to=p.from_addr or "", subject=subject, body=body, thread=thread, in_reply_to=p.message_id,
           references=refs, requires_approval=not auto, due=now, simulated=simulated, product_key=product_key)
     thread.status = "AWAITING_REVIEW"
@@ -300,7 +322,7 @@ async def _free_slots(db: AsyncSession, settings, now: datetime) -> list[datetim
 
 
 async def ingest(db: AsyncSession, settings, mailbox: Mailbox, now: datetime, *, model: ModelClassifier | None = None,
-                 clock=time.monotonic) -> dict:
+                 clock=time.monotonic, drafter=None) -> dict:
     started = clock()
     st = await _state(db)
     res = await mailbox.fetch_since(st.last_uid, st.uidvalidity, FETCH_LIMIT)
@@ -312,7 +334,8 @@ async def ingest(db: AsyncSession, settings, mailbox: Mailbox, now: datetime, *,
             break                       # last_uid not advanced past this message: picked up next cycle
         async with db.begin_nested():
             try:
-                outcome = await ingest_one(db, settings, m.raw, m.uid, now, model=model, simulated=mailbox.simulated)
+                outcome = await ingest_one(db, settings, m.raw, m.uid, now, model=model, simulated=mailbox.simulated,
+                                           drafter=drafter if clock() - started < RUN_BUDGET_SECONDS / 2 else None)
             except Exception as exc:  # one bad message must not block the mailbox
                 logger.exception("mia mail: message uid %s could not be processed", m.uid)
                 outcome = f"error:{type(exc).__name__}"
@@ -500,7 +523,8 @@ async def run_cycle(db: AsyncSession, settings, mailbox: Mailbox, sender: Sender
     # slowest send) always outlives it (security review F1). Everything else is transactional and safe to cancel.
     started = time.monotonic()
     first = await send_due(db, settings, sender, now, started=started)
-    received = await ingest(db, settings, mailbox, now, model=model)
+    from admin_api.app.sales.mail import compose_ai
+    received = await ingest(db, settings, mailbox, now, model=model, drafter=compose_ai.drafter(db, settings))
     summary = await maybe_daily_summary(db, settings, now, mailbox.simulated)
     from admin_api.app.sales import campaign_mail
     campaigns = await campaign_mail.run(db, settings, now)

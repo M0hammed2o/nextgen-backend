@@ -9,7 +9,10 @@ Architecture (answering "rules, generative or hybrid?"): HYBRID, with a hard bou
     fixed list). It can add an escalation, never remove one (classify.classify takes the union), and its opinion caps
     confidence at 0.8 - below the default 85 auto-send threshold, so a model-influenced category always goes to a
     person unless the owner deliberately lowers the threshold.
-  * Because the model never writes customer text, an answer cannot leave the approved knowledge.
+  * Generative drafting (mail/compose_ai.py, MIA_LLM_DRAFTING, off by default) lets the model write the middle
+    paragraphs of a reply from retrieved, numbered approved knowledge. Its output is structured, every cited source is
+    checked, times/commitments/unretrieved names are refused, the outbound guard runs on the whole e-mail, anything
+    failing falls back to the rules draft, and a model-written draft is ALWAYS held for a person's approval.
 
 Providers (env MIA_LLM_PROVIDER): "none" (default - no model call ever), "openai" (reuses OPENAI_API_KEY, the same
 account the WhatsApp bot uses; no new service), "local" (an OpenAI-compatible endpoint such as Ollama on the owner's

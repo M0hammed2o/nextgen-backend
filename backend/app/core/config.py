@@ -193,6 +193,9 @@ class Settings(BaseSettings):
     MIA_LLM_LOCAL_URL: str = ""
     MIA_LLM_LOCAL_MODEL: str = "llama3.1:8b"
     MIA_LLM_TIMEOUT_SECONDS: int = 12
+    # Generative reply drafting (admin_api/app/sales/mail/compose_ai.py). Needs a provider AND an AI budget > 0 on the
+    # dashboard. Model-written drafts are always held for a person's approval.
+    MIA_LLM_DRAFTING: bool = False
 
     # ── NextGen internal AI sales assistant "Mia" (docs/SALES_ASSISTANT.md) ─
     # OFF by default: every /admin/sales-assistant route answers 404 until on.

@@ -336,7 +336,10 @@ async def test_http_inbox_flow_is_super_admin_only_and_simulated(db, clean, monk
             assert thread["messages"][0]["untrusted"] is True and thread["thread"]["counterpart"] == "thandi@example.co.za"
             assert (await c.post(f"{base}/outbox/{d['id']}/approve", headers=h, json={})).json()["status"] == "APPROVED"
             assert (await c.post(f"{base}/run-cycle", headers=h)).json()["send"]["sent"] == 1
-            assert [m["To"] for m in providers._SIM_SENDER.sent] == ["thandi@example.co.za"]
+            # Real clock here: after 23:00 SAST the founder's daily summary is legitimately due as well, so check the
+            # customer got exactly one e-mail and anything else went only to the founder (was a time-of-day flake).
+            to = [m["To"] for m in providers._SIM_SENDER.sent]
+            assert to.count("thandi@example.co.za") == 1 and set(to) <= {"thandi@example.co.za", "info@nextgenintelligence.co.za"}
             monkeypatch.setenv("SALES_ASSISTANT_ENABLED", "false")
             get_settings.cache_clear()
             assert (await c.get(f"{base}/threads", headers=h)).status_code == 404

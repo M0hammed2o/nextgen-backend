@@ -40,6 +40,25 @@ def product_lines(text: str) -> tuple[str | None, list[str]]:
     return key, lines
 
 
+def tail_lines(category: str, *, slots: list[datetime] | None = None, consultation_requested: bool = False) -> list[str]:
+    """The fixed closing lines - the only place meeting times ever enter a reply (real free slots from the calendar)."""
+    if category == "CONSULTATION_REQUEST" or consultation_requested:
+        out = ["We would be glad to set up a free, no-obligation consultation."]
+        if slots:
+            out.append("These times are currently open (South African time):")
+            out += [f"  - {_when(s)}" for s in slots]
+            out.append("Please reply with the one that suits you. Nothing is booked until a member of our team "
+                       "confirms it with you.")
+        else:
+            out.append("A member of our team will contact you to agree on a time; nothing is booked until they "
+                       "confirm it with you.")
+        return out
+    if category == "SALES_ENQUIRY":
+        return ["A member of our team will follow up with the details that apply to your business. If it helps, "
+                "we can also arrange a free consultation."]
+    return ["A member of our team will reply to you personally."]
+
+
 def draft(category: str, *, name: str | None, text: str, prior_outbound: int, slots: list[datetime] | None = None,
           consultation_requested: bool = False) -> tuple[str, str | None]:
     """Returns (body, product_key)."""
@@ -47,24 +66,11 @@ def draft(category: str, *, name: str | None, text: str, prior_outbound: int, sl
     key, facts = product_lines(text)
     again = "Thank you for your reply." if prior_outbound else "Thank you for contacting NextGen Intelligence."
     parts = [hi, "", f"{again} I'm Mia, NextGen Intelligence's AI assistant."]
-    if category == "CONSULTATION_REQUEST" or consultation_requested:
-        parts.append("We would be glad to set up a free, no-obligation consultation.")
-        if slots:
-            parts.append("These times are currently open (South African time):")
-            parts += [f"  - {_when(s)}" for s in slots]
-            parts.append("Please reply with the one that suits you. Nothing is booked until a member of our team "
-                         "confirms it with you.")
-        else:
-            parts.append("A member of our team will contact you to agree on a time; nothing is booked until they "
-                         "confirm it with you.")
-    elif category == "SALES_ENQUIRY":
-        if facts:
-            parts.append("Here is what I can tell you:")
-            parts += [f"  - {f}" for f in facts]
-        parts.append("A member of our team will follow up with the details that apply to your business. If it helps, "
-                     "we can also arrange a free consultation.")
-    else:
-        parts.append("A member of our team will reply to you personally.")
+    consult = category == "CONSULTATION_REQUEST" or consultation_requested
+    if not consult and category == "SALES_ENQUIRY" and facts:
+        parts.append("Here is what I can tell you:")
+        parts += [f"  - {f}" for f in facts]
+    parts += tail_lines(category, slots=slots, consultation_requested=consultation_requested)
     parts += ["", SIGNATURE]
     return "\n".join(parts), key
 
