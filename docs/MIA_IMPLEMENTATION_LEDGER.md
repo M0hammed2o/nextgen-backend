@@ -27,7 +27,7 @@ This is the single running record for the Mia programme. Update it at the end of
 | 7 | Lead research (8 sectors, KZN first) | **Built, simulated source; live fetcher off** | `ef8cc81` | real-DB 6 research tests |
 | 8 | E-mail campaigns | **Built, SIMULATION-only by DB constraint** | `9107f32` | real-DB 8 |
 | 8a | AI provider layer (budget, rate, usage, fallbacks) | **Built; provider `none` by default** | `ef8cc81` | real-DB 4 AI tests |
-| 9 | Dashboard | Backend API `/admin/sales-assistant/mia/*` done (`ef8cc81`); admin UI: see 2026-12-15 second pass | – | HTTP test 1 |
+| 9 | Dashboard | **Built, not deployed.** Backend API `/admin/sales-assistant/mia/*` (`ef8cc81`); admin suite `feat/mia-dashboard`: `60b95d9` (selective port of `0ba8155`), `fc15754`, `58250ec` (10 Mia pages) | admin + backend | admin typecheck clean, vitest 206/206, build OK; no browser run |
 | 10 | Voice | **Evaluation only** (`docs/MIA_VOICE_EVALUATION.md`); voice/telephony modules remain mocks; nothing purchased | `ef8cc81` | – |
 | 11 | Integration and controlled release | Not started | – | – |
 
@@ -144,6 +144,9 @@ Then extend it with a real email channel next to its simulated call channel, kee
 | `aecd4ea` | **Workload isolation.** Hard deadline (`asyncio.wait_for`, 55 s) inside the contact-mail and Mia jobs plus ARQ `timeout=60`; SMTP and IMAP socket timeouts 15 s; IMAP fetch stops taking messages after 20 s; `LEASE` derived from the slowest possible abandoned SMTP thread (7 operations x 15 s + 60 s = 165 s, was 10 min), shared by both senders. Unit 7. |
 | `9107f32` | Reply-To `mia@` (`MARKETING_ACK_REPLY_TO`); `mia_controls` (pause, autonomy, budgets); e-mail campaigns; `0058g_mia_growth`. |
 | `ef8cc81` | Lead research, AI provider layer, `/admin/sales-assistant/mia/*` routes, research cron, voice evaluation. |
+| `c6f4738` | Independent security review (read-only agent): 4 Medium, 4 Low, all fixed (BUG-0296), plus BUG-0295 (quadratic e-mail regexes) found while testing. Self-verified fixes. |
+
+**Final regression (2026-12-15, local Postgres 16, Supabase roles emulated, non-superuser owner):** whole default collection `pytest` 4246 passed / 0 failed / 90 skipped (was 4232); integration 429 passed / 0 failed / 1 skipped (btree_gist fallback). Migrations `0058f` <-> `0058g` round trip clean. Not tested: production, real Supabase, real IMAP/SMTP, real model, browser run of the admin UI. One real outbound request was made during testing: a read-only GET of https://example.com to prove the pinned-IP fetch still verifies TLS.
 
 ### Autonomy (owner decision 2026-12-15: off until the pilot is approved)
 
