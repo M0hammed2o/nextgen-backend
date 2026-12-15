@@ -236,6 +236,7 @@ async def create_synthetic_lead(db: AsyncSession, data: dict, actor: uuid.UUID |
 
 
 SYNTHETIC_NUMBER_SPACE = 10000     # numbers +2799555 0000 .. 9999
+SYNTHETIC_EMAIL_DOMAIN = "synthetic.example.test"
 SYNTHETIC_PHONE_PREFIX = "+2799555"   # ASSUMPTION: +27 99 is not an allocated range; nothing is ever dialled in simulation anyway
 
 
@@ -258,14 +259,17 @@ async def seed_synthetic_leads(db: AsyncSession, *, count: int, product: str, ac
         try:
             lead = await create_synthetic_lead(db, {
                 "business_name": f"Synthetic Test Co {product.title()} {n:04d}", "city": "Durban", "industry": "synthetic",
-                "phone": phone, "products_of_interest": [product]}, actor)
+                "phone": phone, "products_of_interest": [product],
+                # RFC 2606 reserved TLD: undeliverable by definition, so a simulated e-mail can never reach a person.
+                "email": f"synthetic-{n % SYNTHETIC_NUMBER_SPACE:04d}@{SYNTHETIC_EMAIL_DOMAIN}"}, actor)
         except DuplicateLead:
             continue
         if with_consent:
-            db.add(SalesConsentRecord(
-                lead_id=lead.id, channel="VOICE_CALL", basis="EXPRESS_CONSENT", status="GRANTED", evidence_type="OTHER",
-                evidence_reference_enc=identity.enc("synthetic-seed"), obtained_at=now - timedelta(days=1),
-                expires_at=now + timedelta(days=300), verified_at=now))   # recorded/verified by the system: no admin ids
+            for channel in ("VOICE_CALL", "EMAIL"):
+                db.add(SalesConsentRecord(
+                    lead_id=lead.id, channel=channel, basis="EXPRESS_CONSENT", status="GRANTED", evidence_type="OTHER",
+                    evidence_reference_enc=identity.enc("synthetic-seed"), obtained_at=now - timedelta(days=1),
+                    expires_at=now + timedelta(days=300), verified_at=now))   # recorded/verified by the system: no admin ids
             lead.status = "CONTACT_PERMITTED"
         out.append(lead)
     await db.flush()

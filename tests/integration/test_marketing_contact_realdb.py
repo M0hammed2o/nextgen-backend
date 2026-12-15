@@ -128,7 +128,7 @@ async def test_email_sweep_sends_once_and_audits(db, clean):
     import types
     settings = types.SimpleNamespace(
         MIA_SMTP_HOST="h", MIA_SMTP_PORT=465, MIA_SMTP_USERNAME="u", MIA_SMTP_PASSWORD="p",
-        MIA_FROM_ADDRESS="mia@nextgenintelligence.co.za", MIA_FROM_NAME="Mia", MARKETING_CONTACT_NOTIFY_TO="info@nextgenintelligence.co.za",
+        MIA_FROM_ADDRESS="mia@nextgenintelligence.co.za", MIA_FROM_NAME="Mia", MARKETING_CONTACT_NOTIFY_TO="info@nextgenintelligence.co.za", MARKETING_ACK_REPLY_TO="mia@nextgenintelligence.co.za",
     )
     await mailer.send_due(db, settings, now=datetime.now(timezone.utc), sender=sender)
     await mailer.send_due(db, settings, now=datetime.now(timezone.utc), sender=sender)
@@ -179,7 +179,7 @@ async def test_concurrent_email_sweeps_send_each_email_once(db, clean):
 
     settings = types.SimpleNamespace(
         MIA_SMTP_HOST="h", MIA_SMTP_PORT=465, MIA_SMTP_USERNAME="u", MIA_SMTP_PASSWORD="p",
-        MIA_FROM_ADDRESS="mia@nextgenintelligence.co.za", MIA_FROM_NAME="Mia", MARKETING_CONTACT_NOTIFY_TO="info@nextgenintelligence.co.za",
+        MIA_FROM_ADDRESS="mia@nextgenintelligence.co.za", MIA_FROM_NAME="Mia", MARKETING_CONTACT_NOTIFY_TO="info@nextgenintelligence.co.za", MARKETING_ACK_REPLY_TO="mia@nextgenintelligence.co.za",
     )
 
     async def sweep():
@@ -200,7 +200,7 @@ async def test_crash_after_provider_accepts_is_retried_after_the_lease_with_the_
     rid = row.id
     settings = types.SimpleNamespace(
         MIA_SMTP_HOST="h", MIA_SMTP_PORT=465, MIA_SMTP_USERNAME="u", MIA_SMTP_PASSWORD="p",
-        MIA_FROM_ADDRESS="mia@nextgenintelligence.co.za", MIA_FROM_NAME="Mia", MARKETING_CONTACT_NOTIFY_TO="info@nextgenintelligence.co.za",
+        MIA_FROM_ADDRESS="mia@nextgenintelligence.co.za", MIA_FROM_NAME="Mia", MARKETING_CONTACT_NOTIFY_TO="info@nextgenintelligence.co.za", MARKETING_ACK_REPLY_TO="mia@nextgenintelligence.co.za",
     )
     accepted = []
 
@@ -221,7 +221,7 @@ async def test_crash_after_provider_accepts_is_retried_after_the_lease_with_the_
         ok.append(msg["Message-ID"])
 
     async with get_session_factory()() as s:   # restarted worker, inside the lease: nothing
-        await mailer.send_due(s, settings, now=t0 + timedelta(minutes=5), sender=sender)
+        await mailer.send_due(s, settings, now=t0 + mailer.LEASE - timedelta(seconds=1), sender=sender)
     assert ok == []
     async with get_session_factory()() as s:   # after the lease: re-sent once, same Message-ID
         await mailer.send_due(s, settings, now=t0 + mailer.LEASE + timedelta(seconds=1), sender=sender)

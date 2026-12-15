@@ -149,6 +149,9 @@ class Settings(BaseSettings):
     MARKETING_CONTACT_ALLOWED_ORIGINS: str = "https://nextgenintelligence.co.za,https://www.nextgenintelligence.co.za"
     MARKETING_CONTACT_RATE_LIMIT: str = "5/minute;20/day"
     MARKETING_CONTACT_NOTIFY_TO: str = "info@nextgenintelligence.co.za"
+    # Reply-To on the customer acknowledgement: Mia's mailbox, so replies join her threaded conversation history
+    # (owner decision 2026-12-15). Founder notifications still go to MARKETING_CONTACT_NOTIFY_TO.
+    MARKETING_ACK_REPLY_TO: str = "mia@nextgenintelligence.co.za"
     TURNSTILE_SECRET_KEY: str = ""  # optional Cloudflare Turnstile; when set, a valid token is required
 
     # Mia outbound mail (Migadu SMTP). Blank username/password = emails stay queued (pending), never lost.
@@ -172,6 +175,17 @@ class Settings(BaseSettings):
     MIA_FOLLOW_UP_DAYS: int = 3
     MIA_DAILY_SUMMARY_HOUR: int = 7
     MIA_CONSULTATION_REP_ID: str = ""
+    # Lead research (admin_api/app/sales/research). Simulated source unless MIA_RESEARCH_LIVE: then only URLs the
+    # owner submits are fetched (robots.txt honoured, size/time bounded); no search API, no purchased lists.
+    MIA_RESEARCH_LIVE: bool = False
+    # Mia's model provider: "none" (rules only, default), "openai" (reuses OPENAI_API_KEY), "local" (an
+    # OpenAI-compatible endpoint such as Ollama on the owner's Mac Mini; optional, never required - any failure
+    # falls back to rules). Budget and rate limit live in mia_controls (dashboard).
+    MIA_LLM_PROVIDER: str = "none"
+    MIA_LLM_MODEL: str = "gpt-4o-mini"
+    MIA_LLM_LOCAL_URL: str = ""
+    MIA_LLM_LOCAL_MODEL: str = "llama3.1:8b"
+    MIA_LLM_TIMEOUT_SECONDS: int = 12
 
     # ── NextGen internal AI sales assistant "Mia" (docs/SALES_ASSISTANT.md) ─
     # OFF by default: every /admin/sales-assistant route answers 404 until on.

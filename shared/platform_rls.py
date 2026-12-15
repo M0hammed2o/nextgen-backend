@@ -38,6 +38,7 @@ OWN_HARDENING = frozenset({
     "sales_campaigns", "sales_campaign_leads", "sales_calls", "sales_appointments", "sales_calendar_blocks",
     "sales_prepared_messages", "sales_qualifications", "sales_rep_working_hours",
     "mia_email_threads", "mia_email_messages", "mia_email_outbox", "mia_consultation_requests", "mia_mailbox_state",
+    "mia_controls", "mia_research_runs", "mia_research_companies", "mia_research_sources", "mia_research_contacts", "mia_ai_usage",
 })
 
 _NOT_EXT = "NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = c.oid AND d.deptype = 'e')"

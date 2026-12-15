@@ -191,15 +191,71 @@ async def test_injection_email_is_escalated_and_changes_nothing(db, clean):
     assert "password" not in out.sent[0].get_content().lower().split("message (untrusted")[0]
 
 
-async def test_auto_send_only_for_listed_clean_categories(db, clean):
+async def _set_controls(db, **kw):
+    from admin_api.app.sales import controls
+    await controls.update(db, kw, None)
+    await db.commit()
+
+
+async def test_auto_send_needs_the_env_ceiling_and_the_owner_setting(db, clean):
     box, out = SimulatedMailbox(), SimulatedSender()
     st = settings(MIA_DAILY_SUMMARY_HOUR=23, MIA_AUTO_SEND_CATEGORIES="SALES_ENQUIRY")
-    box.deliver(mail("We are interested in your POS system for our restaurant."))
-    await engine.run_cycle(db, st, box, out, NOW)
-    assert [m["To"] for m in out.sent] == ["thandi@example.co.za"]
-    box.deliver(mail("How much does it cost?", frm="B <b@example.co.za>"))       # PRICING: always a person
-    await engine.run_cycle(db, st, box, out, NOW)
-    assert "b@example.co.za" not in [m["To"] for m in out.sent]
+    try:
+        # env ceiling alone: still a draft (auto-send is off by default in mia_controls)
+        box.deliver(mail("We are interested in your POS system for our restaurant."))
+        await engine.run_cycle(db, st, box, out, NOW)
+        assert out.sent == []
+        # owner enables the category: the next routine enquiry is answered automatically
+        await _set_controls(db, auto_send_enabled=True, auto_send_categories=["SALES_ENQUIRY"])
+        box.deliver(mail("We are interested in your POS system for our cafe.", frm="C <c@example.co.za>"))
+        await engine.run_cycle(db, st, box, out, NOW)
+        assert [m["To"] for m in out.sent] == ["c@example.co.za"]
+        box.deliver(mail("How much does it cost?", frm="B <b@example.co.za>"))       # PRICING: always a person
+        await engine.run_cycle(db, st, box, out, NOW)
+        assert "b@example.co.za" not in [m["To"] for m in out.sent]
+        # owner setting without the env ceiling: nothing automatic
+        box.deliver(mail("We are interested in your POS system for our deli.", frm="D <d@example.co.za>"))
+        await engine.run_cycle(db, settings(MIA_DAILY_SUMMARY_HOUR=23), box, out, NOW)
+        assert "d@example.co.za" not in [m["To"] for m in out.sent]
+    finally:
+        await _set_controls(db, auto_send_enabled=False, auto_send_categories=[])
+
+
+async def test_paused_mia_holds_customer_mail_but_founder_mail_flows(db, clean):
+    from admin_api.app.sales import controls
+    box, out = SimulatedMailbox(), SimulatedSender()
+    st = settings(MIA_DAILY_SUMMARY_HOUR=23)
+    try:
+        box.deliver(mail("We are interested in your POS system."))
+        await engine.run_cycle(db, st, box, out, NOW)
+        [draft] = await outbox(db, kind="REPLY")
+        await engine.approve(db, draft, uuid.uuid4(), NOW)
+        await db.commit()
+        await controls.set_paused(db, True, "owner review", None, NOW)
+        await db.commit()
+        box.deliver(mail("Legal: letter of demand", frm="L <l@example.co.za>"))       # escalation -> founder notice
+        out.sent.clear()
+        await engine.run_cycle(db, st, box, out, NOW)
+        assert [m["To"] for m in out.sent] == ["info@nextgenintelligence.co.za"]
+        await controls.set_paused(db, False, None, None, NOW)
+        await db.commit()
+        out.sent.clear()
+        await engine.run_cycle(db, st, box, out, NOW)
+        assert "thandi@example.co.za" in [m["To"] for m in out.sent]
+    finally:
+        await controls.set_paused(db, False, None, None, NOW)
+        await db.commit()
+
+
+async def test_simulated_rows_are_never_sent_through_a_live_sender(db, clean):
+    box, sim = SimulatedMailbox(), SimulatedSender()
+    st = settings(MIA_DAILY_SUMMARY_HOUR=23)
+    box.deliver(mail("Legal: letter of demand"))
+    await engine.ingest(db, st, box, NOW)          # founder notice queued as simulated
+    live = SimulatedSender()
+    live.simulated = False
+    r = await engine.send_due(db, st, live, NOW)
+    assert live.sent == [] and r["blocked"] >= 1
 
 
 async def test_spoofed_reply_into_a_thread_is_escalated(db, clean):

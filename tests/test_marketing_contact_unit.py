@@ -125,7 +125,7 @@ def _settings(**kw):
     base = dict(
         MIA_SMTP_HOST="smtp.migadu.com", MIA_SMTP_PORT=465, MIA_SMTP_USERNAME="mia@nextgenintelligence.co.za",
         MIA_SMTP_PASSWORD="x", MIA_FROM_ADDRESS="mia@nextgenintelligence.co.za",
-        MIA_FROM_NAME="Mia, NextGen Intelligence AI assistant", MARKETING_CONTACT_NOTIFY_TO="info@nextgenintelligence.co.za",
+        MIA_FROM_NAME="Mia, NextGen Intelligence AI assistant", MARKETING_CONTACT_NOTIFY_TO="info@nextgenintelligence.co.za", MARKETING_ACK_REPLY_TO="mia@nextgenintelligence.co.za",
     )
     base.update(kw)
     return types.SimpleNamespace(**base)
@@ -141,6 +141,13 @@ def _enquiry(**kw):
     )
     e.__dict__.update(kw)
     return e
+
+
+def test_acknowledgement_replies_go_to_mia_and_notifications_to_info():
+    ack = mailer.acknowledgement(_settings(), _enquiry())
+    assert ack["Reply-To"] == "mia@nextgenintelligence.co.za"       # owner decision 2026-12-15: Mia keeps the thread
+    note = mailer.founder_notification(_settings(), _enquiry())
+    assert note["To"] == "info@nextgenintelligence.co.za"
 
 
 def test_acknowledgement_discloses_ai_and_promises_nothing():

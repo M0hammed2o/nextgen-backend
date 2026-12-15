@@ -120,7 +120,7 @@ AI assistant, NextGen Intelligence (Pty) Ltd
 https://nextgenintelligence.co.za
 Privacy policy: https://nextgenintelligence.co.za/privacy
 """
-    return _base(settings, e.email, "We've received your enquiry | NextGen Intelligence", body, reply_to="info@nextgenintelligence.co.za")
+    return _base(settings, e.email, "We've received your enquiry | NextGen Intelligence", body, reply_to=settings.MARKETING_ACK_REPLY_TO)
 
 
 def founder_notification(settings, e: MarketingEnquiry) -> EmailMessage:

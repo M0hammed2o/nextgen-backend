@@ -58,17 +58,13 @@ from backend.app.marketing.mailer import LEASE  # noqa: E402  derived from SMTP 
 MAX_ATTEMPTS = 8
 RUN_BUDGET_SECONDS = 45
 _ENQUIRY_REF = re.compile(r"<enquiry-([0-9a-f-]{36})-(?:ack|notify)@", re.I)
-CUSTOMER_KINDS = ("REPLY", "FOLLOW_UP")
+CUSTOMER_KINDS = ("REPLY", "FOLLOW_UP", "CAMPAIGN")
 
 
 # ── helpers ─────────────────────────────────────────────────────────────────
 
 def _domain(settings) -> str:
     return settings.MIA_FROM_ADDRESS.split("@")[-1]
-
-
-def _auto_send(settings) -> set[str]:
-    return {c.strip().upper() for c in (settings.MIA_AUTO_SEND_CATEGORIES or "").split(",") if c.strip()}
 
 
 def _hash(addr: str | None) -> str | None:
@@ -178,6 +174,9 @@ async def _handle_bounce(db: AsyncSession, p: ParsedEmail, now: datetime) -> str
     if row.kind in CUSTOMER_KINDS and addr:
         await service.add_suppression(db, phone=None, email=addr, reason="HARD_BOUNCE", note="delivery report", actor=None)
         await _cancel_queued(db, to_hash=_hash(addr), why="address bounced permanently")
+        if row.thread_id:
+            from admin_api.app.sales import campaign_mail
+            await campaign_mail.on_thread_event(db, row.thread_id, "BOUNCED", now)
     return "bounce"
 
 
@@ -220,7 +219,10 @@ async def ingest_one(db: AsyncSession, settings, raw: bytes, uid: int | None, no
     thread.category = c.category if c.category not in ("AUTO_REPLY", "OTHER") else (thread.category or c.category)
     await db.flush()
     if c.category not in ("AUTO_REPLY", "SPAM"):
-        await _cancel_queued(db, thread_id=thread.id, kinds=("FOLLOW_UP",), why="the person replied")
+        await _cancel_queued(db, thread_id=thread.id, kinds=("FOLLOW_UP", "CAMPAIGN"), why="the person replied")
+        # A reply to a campaign e-mail suspends that lead's sequence: a person (or Mia's reply flow) takes over.
+        from admin_api.app.sales import campaign_mail
+        await campaign_mail.on_thread_event(db, thread.id, "UNSUBSCRIBED" if c.category == "UNSUBSCRIBE" else "REPLIED", now)
     if c.category == "UNSUBSCRIBE":
         if p.from_addr:
             await service.add_suppression(db, phone=None, email=p.from_addr, reason="OPT_OUT_REQUEST", note="email request", actor=None)
@@ -253,7 +255,13 @@ async def ingest_one(db: AsyncSession, settings, raw: bytes, uid: int | None, no
                   "Proposed times: " + (", ".join(respond._when(s) for s in slots) if slots else "none (no rep calendar configured)"),
                   "", "Message (untrusted, as received):", p.new_text[:3000]], now, simulated)
     body, product_key = respond.draft(c.category, name=p.from_name, text=p.new_text, prior_outbound=prior_out, slots=slots)
-    auto = c.category in _auto_send(settings)
+    from admin_api.app.sales import controls
+    decision = await controls.auto_send_decision(
+        db, settings, category=c.category, confidence=c.confidence, injection_flags=c.injection_flags,
+        guard_flags=outbound_flags(body, counterparty=p.from_addr or "", product_key=product_key), suppressed=on_list, now=now)
+    auto = decision.auto
+    if not auto:
+        audit(db, None, "mail.held_for_review", "mia_email_thread", thread.id, {"why": decision.reasons[:6]})
     queue(db, settings, kind="REPLY", to=p.from_addr or "", subject=subject, body=body, thread=thread, in_reply_to=p.message_id,
           references=refs, requires_approval=not auto, due=now, simulated=simulated, product_key=product_key)
     thread.status = "AWAITING_REVIEW"
@@ -344,10 +352,23 @@ async def send_due(db: AsyncSession, settings, sender: Sender, now: datetime, cl
     for r in rows:
         r.next_attempt_at = now + LEASE
     await db.commit()
-    out = {"sent": 0, "failed": 0, "blocked": 0}
+    out = {"sent": 0, "failed": 0, "blocked": 0, "held": 0}
+    from admin_api.app.sales import controls
+    stop = await controls.halted(db)
     for r in rows:
         if clock() - started > RUN_BUDGET_SECONDS:
             break
+        if r.simulated and not sender.simulated:
+            # Queued in simulation (test conversations, synthetic campaign leads): never delivered for real.
+            r.status, r.last_error = "CANCELLED", "simulated message is never sent through a live mailbox"
+            out["blocked"] += 1
+            await db.commit()
+            continue
+        if stop and r.kind in CUSTOMER_KINDS:
+            r.next_attempt_at = now        # paused / emergency stop: held, released on resume; founder mail still flows
+            out["held"] += 1
+            await db.commit()
+            continue
         if r.kind in CUSTOMER_KINDS:
             to = identity.dec(r.to_enc)
             if await suppression_for(db, email=to, phone=None):
@@ -468,6 +489,9 @@ async def run_cycle(db: AsyncSession, settings, mailbox: Mailbox, sender: Sender
     now = now or datetime.now(timezone.utc)
     received = await ingest(db, settings, mailbox, now, model=model)
     summary = await maybe_daily_summary(db, settings, now, mailbox.simulated)
+    from admin_api.app.sales import campaign_mail
+    campaigns = await campaign_mail.run(db, settings, now)
+    await db.commit()
     sent = await send_due(db, settings, sender, now)
-    return {"received": received, "daily_summary_queued": summary, "send": sent,
+    return {"received": received, "daily_summary_queued": summary, "campaigns": campaigns, "send": sent,
             "live": not (mailbox.simulated and sender.simulated)}
