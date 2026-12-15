@@ -17,9 +17,49 @@ Verified locally (2026-12-14):
 - origin/main's own real-DB suite against that DB (0058a applied): 226 passed, 1 failed
   (`test_digital_receipts_realdb::...two_simultaneous_requests...`, a concurrency test that passed when re-run alone and
   touches no online-ordering table: flaky, not caused by 0058a). So the production code runs with the new columns/table present.
-- **Rollback hazard (verified):** production code without 0058a cannot boot against a DB at 0058a: `start.sh` (`set -e`)
-  runs `alembic upgrade head`, which fails with "Can't locate revision identified by '0058a_online_ordering'".
-  To roll back the code you must FIRST run `alembic downgrade 0058_business_menu_images` with this branch's code.
+- **Rollback hazard: exact cause (verified 2026-12-15).** `start.sh:2` sets `set -e` and `start.sh:5` runs
+  `alembic upgrade head` before uvicorn starts (the Dockerfile CMD is `/app/start.sh`). A build of 29f56ab has no
+  `0058a_online_ordering` file in `shared/migrations/versions/`, so Alembic aborts with
+  `Can't locate revision identified by '0058a_online_ordering'` (exit non-zero) and the container never serves.
+  It is NOT a model, enum or column problem: there is no application-level head check in 29f56ab, and the old
+  application code itself runs fine on a DB at 0058a (proved by booting uvicorn directly, see the matrix below).
+  `orders.source` is a plain String, so the new `WEB` value is read and written by old code without error;
+  the 5 new `businesses` columns all have server defaults and `online_orders` is a new table the old code never touches.
+  The 0058a migration is already expand-only, so no change to it was needed.
+- **Fix: a "bridge" build for rollback.** `start.sh` cannot be changed in an already-deployed build, so the safe
+  rollback target is old code PLUS the migration file. Branch `release/online-ordering-bridge` (commit `c1b6dc5`,
+  local, not pushed) is 29f56ab plus one byte-identical copy of `0058a_online_ordering.py` (git blob
+  `143547dd1e13...` on both branches). It has no code change. Because it is one added file it can be cherry-picked
+  onto any other base (e.g. a78a436 minus the feature) if production turns out to run a different commit.
+  Once `feat/online-ordering` is merged to main the file is in main and the bridge is no longer needed
+  (identical content merges cleanly).
+
+**Safe sequence (zero downtime) and rollback**
+1. Deploy: merge `feat/online-ordering`. The new instance's `start.sh` runs 0058 -> 0058a while the old instance
+   keeps serving (verified: 29f56ab's running app works on a DB at 0058a). Then it takes traffic.
+2. Rollback (code only, no data loss): redeploy the bridge commit `c1b6dc5` (or any build that contains
+   `0058a_online_ordering.py`). It boots on a DB at 0058a, `alembic upgrade head` is a no-op, and old code serves
+   normally, including existing WEB orders. The 0058a tables/columns stay in place, unused.
+3. Optional later cleanup: `alembic downgrade 0058_business_menu_images` using any build that has the file (bridge or
+   new code). This DROPS `online_orders` (tracking tokens, idempotency keys) and the 5 `businesses.online_ordering_*`
+   settings; `orders` rows, including WEB ones, are untouched. After this, plain 29f56ab boots again.
+4. NEVER redeploy plain 29f56ab (or a78a436 without the feature) while the DB is at 0058a: it fails at `start.sh:5`.
+   (Alternative that avoids the bridge: temporarily change the Render start command to skip `alembic upgrade head`;
+   not recommended, it hides real migration failures.)
+
+Verification matrix, isolated Postgres (db `ogcompat_2`, never production), schema built from 29f56ab's migrations to
+0058, seeded business + 3 WhatsApp orders:
+| Step | Result |
+|---|---|
+| (a) 29f56ab at 0058: health, owner login, orders list | PASS (200 / token / 200) |
+| (b) upgrade to 0058a using the bridge build | PASS |
+| (c1) plain 29f56ab `alembic upgrade head` at 0058a (= start.sh:5) | FAIL as predicted: "Can't locate revision" |
+| (c2) plain 29f56ab app (uvicorn) at 0058a: health, login, list | PASS |
+| (c3) bridge build at 0058a: `alembic upgrade head` no-op, health, login, list | PASS |
+| (d) new code at 0058a: enable tenant, public menu, place WEB order (201, BO-000001) | PASS |
+| (e) bridge and plain-29f56ab app at 0058a with that WEB order present: list shows it; advance its status; create a manual order | PASS (200/200/201) |
+| (f) `alembic downgrade -1` (0058a -> 0058): orders MANUAL=1 WEB=1 WHATSAPP=3 identical before/after; online_orders gone; plain 29f56ab `alembic upgrade head` no-op, boots, list, status change, manual order create | PASS |
+| (g) re-upgrade to 0058a, downgrade/upgrade again, new code places another web order (201) | PASS |
 
 **Which ships first.** Recommended: ship this branch first (it is based on production; the release is still blocked on
 security steps). Then re-chain the release, not this file:
@@ -78,7 +118,9 @@ Slug changes are admin-only (admin API), by design.
 ## 7. Rollback (in this order)
 1. Switch the tenant off in the manager (instant).
 2. Remove/park the static site or its custom domain; remove the `order` CNAME.
-3. Backend: with THIS branch's code still deployed, run `alembic downgrade 0058_business_menu_images` (drops
-   `online_orders` and the 5 columns; web orders stay as ordinary orders with source WEB, their tracking links stop),
-   then revert the backend merge. Never revert the code first (boot would fail, see section 1).
+3. Backend: redeploy the bridge build (`release/online-ordering-bridge` @ `c1b6dc5`, section 1): old code that still
+   contains the 0058a migration file, so it boots on a DB at 0058a. Do NOT redeploy plain 29f56ab/a78a436 while the DB
+   is at 0058a. Downgrading the schema (`alembic downgrade 0058_business_menu_images`, drops `online_orders` and the 5
+   columns; web orders stay as ordinary orders with source WEB, their tracking links stop) is optional and can be done
+   later from the bridge or the new code; only after it can plain 29f56ab be deployed.
 4. Revert staff/manager merges if wanted (they only add a badge and a page).
