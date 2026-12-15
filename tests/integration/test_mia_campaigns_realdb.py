@@ -80,13 +80,39 @@ def reply(to_msg_id: str, frm: str, body: str) -> bytes:
 
 
 async def test_sectors_without_a_live_published_offering_cannot_be_campaigned(db, clean):
-    for sector in ("AI_CAMERAS_SECURITY", "PROPERTY_MANAGEMENT", "FLEET_GOVERNANCE"):
+    # Proplyst and GenBridge Fleet Governance belong to GENBRIDGE (Pty) Ltd (live site, genbridge.ts): never campaigned.
+    for sector in ("PROPERTY_MANAGEMENT", "FLEET_GOVERNANCE"):
         with pytest.raises(campaign_mail.CampaignError) as e:
             await campaign_mail.create(db, {"sector": sector}, None)
         assert e.value.code == "SECTOR_NOT_CAMPAIGN_READY"
     with pytest.raises(campaign_mail.CampaignError) as e:
         await campaign_mail.create(db, {"sector": "INVENTORY", "mode": "LIVE"}, None)
     assert e.value.code == "LIVE_MODE_NOT_AVAILABLE"
+
+
+async def test_every_campaign_ready_offering_passes_the_claim_checks(db, clean):
+    """Every published offering, with EVERY one of its client references, must compose to copy Mia's own outbound guard
+    accepts - otherwise a campaign for that sector would always be held. AI camera monitoring is live on the deployed
+    site (ai-security.ts); Proplyst/Fleet are GenBridge's and stay out."""
+    import dataclasses
+    from admin_api.app.sales import portfolio
+    ready = [s for s, o in portfolio.OFFERINGS.items() if o.campaign_ready]
+    assert "AI_CAMERAS_SECURITY" in ready and "PROPERTY_MANAGEMENT" not in ready and "FLEET_GOVERNANCE" not in ready
+    lead = types.SimpleNamespace(business_name="Example Trading", city="Durban", email_enc=None)
+    for sector in ready:
+        c = await campaign_mail.create(db, {"name": f"t-{sector}", "sector": sector}, None)
+        off = portfolio.OFFERINGS[sector]
+        for ref in off.references or ((),):
+            variant = dataclasses.replace(off, references=(ref,) if ref else ())
+            orig = portfolio.OFFERINGS[sector]
+            portfolio.OFFERINGS[sector] = variant
+            try:
+                for stage in (0, 1):
+                    _, body, flags = campaign_mail.compose(c, lead, stage=stage)
+                    assert flags == [], (sector, ref, stage, flags)
+                    assert "GenBridge" not in body and "GENBRIDGE" not in body
+            finally:
+                portfolio.OFFERINGS[sector] = orig
 
 
 async def test_owner_copy_with_a_price_or_link_is_refused(db, clean):

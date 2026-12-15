@@ -218,5 +218,5 @@ async def test_dashboard_api_is_super_admin_only_and_works_in_simulation(db, cle
             assert (await c.get(f"{base}/{path}", headers=h)).status_code == 200, path
         audit = (await c.get(f"{base}/audit?action_prefix=read.", headers=h)).json()["data"]
         assert any(e["action"] == "sales.read.research_company" for e in audit)
-        r = await c.post(f"{base}/campaigns", headers=h, json={"name": "Cams", "sector": "AI_CAMERAS_SECURITY"})
+        r = await c.post(f"{base}/campaigns", headers=h, json={"name": "Props", "sector": "PROPERTY_MANAGEMENT"})
         assert r.status_code == 409
