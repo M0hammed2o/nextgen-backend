@@ -1,7 +1,10 @@
 # BUG-0293 — Supabase Data API exposure: verification, remediation, rollback
 
 Status (2026-12-15): **unconfirmed on production**. Remediation prepared and tested locally only:
-migrations `0058d_sales_rls` (Mia tables) and `0058e_platform_rls` (every other `public` object).
+migrations `0058a`/`0058d`/`0058f` harden the contact-form and Mia tables they create (they ship with those features).
+Everything else is covered by an **owner-run operation, not a migration**: `shared/platform_rls.py` +
+`scripts/platform_rls_hardening.py` (2026-12-15 change: the former `0058e_platform_rls` migration was removed so the
+broad hardening can never run automatically on deploy or ride along with the contact-form release).
 
 ## Why this matters
 
@@ -38,7 +41,7 @@ select schemaname, tablename, policyname, roles, cmd, qual from pg_policies wher
 select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
 where n.nspname = 'public' and has_function_privilege('anon', p.oid, 'EXECUTE');
 
--- e) The app role: does it own the tables / bypass RLS? (decides whether 0058e is safe)
+-- e) The app role: does it own the tables / bypass RLS? (decides whether the hardening is safe; P1)
 select current_user, rolsuper, rolbypassrls from pg_roles where rolname = current_user;
 select distinct pg_get_userbyid(c.relowner) as owner from pg_class c join pg_namespace n on n.oid = c.relnamespace
 where n.nspname = 'public' and c.relkind in ('r','p');
@@ -61,29 +64,43 @@ Do **not** test by fetching real rows through the API; the catalogue query is su
 
 So no NextGen application depends on `anon`/`authenticated` table access.
 
-## 3. Remediation (in the release, not applied to production)
+## 3. Remediation (owner-run; not applied to production)
 
-`0058e_platform_rls`: pre-flight refuses unless the migrating role (= app role) owns every table or has
-BYPASSRLS; then enables RLS (no policies) on every `public` table, revokes all from `anon`/`authenticated`
-on tables, views and sequences, and revokes those roles from this role's default privileges.
+```
+python scripts/platform_rls_hardening.py audit                 # read-only, catalogue only (default)
+python scripts/platform_rls_hardening.py apply --confirm       # pre-flight + apply, ONE transaction
+python scripts/platform_rls_hardening.py rollback --confirm
+```
+`DATABASE_URL` from the environment (the application's own role). The audit selects no data rows.
 
-Tested locally (Postgres 16, Supabase roles emulated, default privileges granting the API roles):
-- migrated and ran the whole integration suite as a **non-superuser, non-BYPASSRLS owner** (as on Supabase): 383 passed; the only error was an SSE test needing Redis, which was not started.
-- After the migration: 68/68 tables RLS on, 0 readable by `anon`; a newly created table inherits no API grant.
-- Pre-flight refused a role that did not own the tables, before changing anything.
-- Down to 0058 and back up: clean.
+Pre-flight (refuses, nothing changes):
+- **P1** the applying role owns, or bypasses RLS on, every non-extension `public` table.
+- **P2** no other login role (beyond `anon`/`authenticated`, the owner and Supabase's internal roles) reads `public`
+  tables without BYPASSRLS. Such a role (a BI tool, a reporting user) would silently see zero rows. Allow-list it with
+  `--allow-role NAME` only after confirming what it is.
+
+Reported by the audit for a human to judge: SECURITY DEFINER functions, views without `security_invoker`, tables in
+the `supabase_realtime` publication, `storage.objects` RLS state and storage policy count (storage is never modified),
+API-executable functions.
+
+Apply: RLS on every non-extension table; REVOKE ALL from `anon`/`authenticated` on tables, views, materialised views
+and sequences; REVOKE EXECUTE on non-extension, non-trigger functions from `PUBLIC` and the API roles (PostgreSQL
+grants function EXECUTE to PUBLIC by default, so revoking `anon` alone leaves RPC open - found by the test); revoke
+the matching default privileges.
+
+Tested locally (Postgres 16, `anon`/`authenticated` emulated with Supabase-style default grants, run as a
+non-superuser, non-BYPASSRLS owner): `tests/integration/test_platform_rls_realdb.py` 5/5 - after apply no table
+without RLS, nothing API-readable, no API-executable function, new tables/functions inherit nothing, the owner still
+reads, P2 refuses an unknown reader role and passes when it is allow-listed, rollback keeps the contact/Mia tables.
 
 ## 4. Rollback
 
-If the app cannot read a table after deploy (should be impossible given the pre-flight):
-
-```sql
-alter table public.<table> disable row level security;   -- per affected table, immediately effective
-```
-or `alembic downgrade 0058d_sales_rls` (disables RLS on all tables except the contact/Mia ones).
-Neither re-grants `anon`/`authenticated`; nothing in NextGen needs them.
+`python scripts/platform_rls_hardening.py rollback --confirm` disables RLS on every table except the contact/Mia
+ones; or per table: `alter table public.<table> disable row level security;` (immediately effective).
+Grants (API roles, PUBLIC EXECUTE) are not restored: nothing in NextGen needs them; if a real dependency appears,
+grant that single object deliberately.
 
 ## 5. If production shows the exposure before the release ships
 
-Do not wait for the release: the owner can run 0058e's SQL by hand in the SQL editor after reviewing
-query (e). That is a production change and needs the owner's explicit approval.
+Not tied to any release: run `audit`, review it with me, then `apply --confirm` from a machine holding the
+production `DATABASE_URL` (or paste `shared/platform_rls.py`'s SQL into the SQL editor). That is a production change and needs the owner's explicit approval.

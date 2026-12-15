@@ -1,17 +1,17 @@
 """Mia email management: threads, messages, outbox, consultation requests, mailbox state; HARD_BOUNCE suppression.
 
 Revision ID: 0058f_mia_email
-Revises: 0058e_platform_rls
+Revises: 0058d_sales_rls
 
 DDL frozen from shared/models/mia_email.py at authoring time (2026-12-15). Every table gets RLS on and
-the Supabase API roles revoked, the same standard as 0058a/0058d/0058e. Personal data columns (*_enc)
+the Supabase API roles revoked, the same standard as 0058a/0058d. Personal data columns (*_enc)
 are Fernet-encrypted by the application.
 """
 
 from alembic import op
 
 revision = "0058f_mia_email"
-down_revision = "0058e_platform_rls"
+down_revision = "0058d_sales_rls"
 branch_labels = None
 depends_on = None
 
