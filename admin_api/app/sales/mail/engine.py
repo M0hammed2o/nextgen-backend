@@ -58,7 +58,7 @@ from backend.app.marketing.mailer import LEASE  # noqa: E402  derived from SMTP 
 MAX_ATTEMPTS = 8
 RUN_BUDGET_SECONDS = 45
 _ENQUIRY_REF = re.compile(r"<enquiry-([0-9a-f-]{36})-(?:ack|notify)@", re.I)
-CUSTOMER_KINDS = ("REPLY", "FOLLOW_UP", "CAMPAIGN")
+CUSTOMER_KINDS = ("REPLY", "FOLLOW_UP", "CAMPAIGN", "REMINDER")
 
 
 # ── helpers ─────────────────────────────────────────────────────────────────
@@ -312,10 +312,9 @@ async def _free_slots(db: AsyncSession, settings, now: datetime) -> list[datetim
     if not settings.MIA_CONSULTATION_REP_ID:
         return []
     try:
-        from admin_api.app.sales import calendar as cal
-        rep = uuid.UUID(settings.MIA_CONSULTATION_REP_ID)
+        from admin_api.app.sales import consultations
         near = add_business_days(now, 2).astimezone(SAST).replace(hour=10)
-        return await cal.find_alternatives(cal.get_calendar(cal.default_calendar_name()), db, rep, near, 30, now, limit=3)
+        return await consultations.free_slots(db, settings, now, near, limit=3)       # hours, holidays, calendar, buffer
     except Exception:
         logger.warning("consultation slots unavailable", exc_info=True)
         return []
@@ -397,6 +396,19 @@ async def send_due(db: AsyncSession, settings, sender: Sender, now: datetime, cl
             out["held"] += 1
             await db.commit()
             continue
+        if r.kind == "CAMPAIGN" and not r.simulated:
+            from admin_api.app.sales import campaign_mail
+            verdict = await campaign_mail.final_check(db, settings, r, now)      # immediately before the hand-off
+            if verdict is not None:
+                action, why = verdict
+                if action == "cancel":
+                    r.status, r.last_error = "CANCELLED", why[:300]
+                    out["blocked"] += 1
+                else:
+                    r.next_attempt_at, r.last_error = now + timedelta(hours=1), why[:300]
+                    out["held"] += 1
+                await db.commit()
+                continue
         if r.kind in CUSTOMER_KINDS:
             to = identity.dec(r.to_enc)
             if await suppression_for(db, email=to, phone=None):

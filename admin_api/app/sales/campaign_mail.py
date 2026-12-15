@@ -2,10 +2,15 @@
 Industry e-mail campaigns (channel EMAIL on the existing sales_campaigns / sales_campaign_leads tables).
 
 Safety model:
-  * sales_campaigns.mode is constrained to 'SIMULATION' in the database: every campaign e-mail is queued as a
-    simulated outbox row, and engine.send_due never hands a simulated row to a live mailbox. Simulation campaigns may
-    only include synthetic leads (compliance.email_eligibility -> REAL_LEAD_IN_SIMULATION). Live campaigns need a
-    reviewed migration plus the owner's authorisation.
+  * Campaigns are created in SIMULATION: every e-mail is a simulated outbox row, engine.send_due never hands a simulated
+    row to a live mailbox, and simulation may only include synthetic leads (REAL_LEAD_IN_SIMULATION).
+  * LIVE (0058h) is a separate, gated step - all of these must hold, and the database enforces the second:
+      1. deployment switches MIA_CAMPAIGNS_LIVE and MIA_EMAIL_LIVE (off by default);
+      2. a super-admin authorises the campaign (authorise_live): recorded who/when and the SHA-256 of the exact copy
+         (every stage, rendered); any later change to the copy or the published wording voids the authorisation;
+      3. a FINAL check immediately before each send (final_check, called by engine.send_due): switches, campaign
+         ACTIVE + LIVE + authorised + copy unchanged, Mia not paused, lead eligibility (verified EMAIL consent, shared
+         suppression, unsubscribe/bounce status, do-not-contact), a frequency limit across campaigns, and the daily caps.
   * Eligibility is re-checked for every e-mail at send time: verified EMAIL consent (POPIA s69 - a published address
     is never consent), the shared do-not-contact list, lead status, emergency stop, Mia paused.
   * Content: the owner's guard-checked opening + published offering wording (portfolio.py) + the free-consultation
@@ -35,7 +40,25 @@ SAST = ZoneInfo("Africa/Johannesburg")
 SEND_HOURS = (8, 17)
 # Eligibility codes that will not clear by waiting: the lead leaves the sequence.
 PERMANENT = {"REAL_LEAD_IN_SIMULATION", "NO_EMAIL", "DO_NOT_CONTACT", "LEAD_NOT_INTERESTED", "CONTACT_NOT_PERMITTED",
-             "ALREADY_CUSTOMER", "DEMO_ALREADY_CONFIRMED", "NO_LAWFUL_BASIS", "SUPPRESSED", "LIVE_MODE_NOT_AVAILABLE"}
+             "ALREADY_CUSTOMER", "DEMO_ALREADY_CONFIRMED", "NO_LAWFUL_BASIS", "SUPPRESSED", "LIVE_MODE_NOT_AVAILABLE",
+             "SYNTHETIC_IN_LIVE"}
+FREQUENCY_DAYS = 7        # at most one campaign e-mail per address per 7 days across ALL campaigns (follow-ups included)
+
+
+def live_enabled(settings) -> bool:
+    return bool(getattr(settings, "MIA_CAMPAIGNS_LIVE", False) and getattr(settings, "MIA_EMAIL_LIVE", False))
+
+
+def copy_fingerprint(c: SalesCampaign) -> str:
+    """SHA-256 of every stage of the e-mail as it would render for a fixed placeholder business. Changes whenever the
+    owner's subject/opening, the sector, the published wording (portfolio.py), the signature or the sequence change."""
+    import hashlib
+    lead = SalesLead(business_name="{business}", business_name_key="{business}", city=None)
+    parts = [c.sector or "", str(c.max_follow_ups)]
+    for stage in range(0, 1 + c.max_follow_ups):
+        subject, body, _ = compose(c, lead, stage=stage)
+        parts += [subject, body]
+    return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()
 
 
 class CampaignError(ValueError):
@@ -129,7 +152,7 @@ async def audience(db: AsyncSession, c: SalesCampaign, now: datetime, *, limit: 
     st = await compliance.get_settings_row(db)
     out = []
     for lead in leads:
-        el = await compliance.email_eligibility(db, lead, now=now, settings=st, campaign=None, mode=c.mode)
+        el = await compliance.email_eligibility(db, lead, now=now, settings=st, campaign=None, mode=c.mode, live_enabled=True)
         out.append({"lead_id": str(lead.id), "business_name": lead.business_name, "city": lead.city,
                     "is_synthetic": lead.is_synthetic, "eligible": el.eligible, "codes": el.codes})
     return out
@@ -150,7 +173,7 @@ async def add_leads(db: AsyncSession, c: SalesCampaign, lead_ids: list[uuid.UUID
         if (await db.execute(select(SalesCampaignLead.id).where(SalesCampaignLead.campaign_id == c.id,
                                                                 SalesCampaignLead.lead_id == lid))).scalar_one_or_none():
             continue
-        el = await compliance.email_eligibility(db, lead, now=now, settings=st, campaign=None, mode=c.mode)
+        el = await compliance.email_eligibility(db, lead, now=now, settings=st, campaign=None, mode=c.mode, live_enabled=True)
         hard = [x for x in el.codes if x in PERMANENT]
         if hard:
             skipped.append({"lead_id": str(lid), "codes": hard})
@@ -214,7 +237,8 @@ async def run(db: AsyncSession, settings, now: datetime, *, campaign_id: uuid.UU
             .order_by(SalesCampaignLead.added_at).limit(max(left, 0)).with_for_update(skip_locked=True))).scalars().all()
         for cl in due:
             lead = await db.get(SalesLead, cl.lead_id)
-            el = await compliance.email_eligibility(db, lead, now=now, settings=st, campaign=c, mode=c.mode)
+            el = await compliance.email_eligibility(db, lead, now=now, settings=st, campaign=c, mode=c.mode,
+                                                    live_enabled=live_enabled(settings))
             cl.last_eligibility_codes = el.codes
             if not el.eligible:
                 if any(x in PERMANENT for x in el.codes):
@@ -294,3 +318,76 @@ async def report(db: AsyncSession, c: SalesCampaign) -> dict:
     return {"leads": by, "emails": ob, "sent": sent, "replies": by.get("REPLIED", 0), "unsubscribes": by.get("UNSUBSCRIBED", 0),
             "bounces": by.get("BOUNCED", 0), "reply_rate": round(by.get("REPLIED", 0) / reached, 3) if reached else 0.0,
             "simulated": c.mode == "SIMULATION"}
+
+
+# ── live mode: authorisation and the final pre-send check ───────────────────
+
+async def authorise_live(db: AsyncSession, settings, c: SalesCampaign, actor: uuid.UUID, now: datetime) -> SalesCampaign:
+    if not live_enabled(settings):
+        raise CampaignError("LIVE_NOT_ENABLED", "Live campaigns are switched off for this deployment (MIA_CAMPAIGNS_LIVE)", 409)
+    if c.channel != "EMAIL":
+        raise CampaignError("NOT_EMAIL_CAMPAIGN", "Only e-mail campaigns can go live")
+    if c.status not in ("DRAFT", "PAUSED"):
+        raise CampaignError("CAMPAIGN_NOT_EDITABLE", "Pause the campaign before authorising it", 409)
+    if not portfolio.OFFERINGS[c.sector].campaign_ready:
+        raise CampaignError("SECTOR_NOT_CAMPAIGN_READY", portfolio.OFFERINGS[c.sector].hold_reason or c.sector, 409)
+    lead = SalesLead(business_name="Example Business (Pty) Ltd", business_name_key="example", city="Durban")
+    for stage in range(0, 1 + c.max_follow_ups):
+        _, _, flags = compose(c, lead, stage=stage)
+        if flags:
+            raise CampaignError("COPY_NOT_APPROVED", f"E-mail {stage + 1} needs changing: " + ", ".join(flags))
+    c.mode, c.live_authorised_by_admin_user_id, c.live_authorised_at = "LIVE", actor, now
+    c.live_copy_sha256 = copy_fingerprint(c)
+    c.audience = {**(c.audience or {}), "synthetic_only": False}
+    audit(db, actor, "campaign.live_authorised", "sales_campaign", c.id, {"copy_sha256": c.live_copy_sha256})
+    return c
+
+
+async def revoke_live(db: AsyncSession, c: SalesCampaign, actor: uuid.UUID, now: datetime) -> SalesCampaign:
+    """Back to SIMULATION. Real leads already added are then skipped (REAL_LEAD_IN_SIMULATION); queued live e-mails
+    are cancelled at their final check."""
+    c.mode, c.live_authorised_by_admin_user_id, c.live_authorised_at, c.live_copy_sha256 = "SIMULATION", None, None, None
+    audit(db, actor, "campaign.live_revoked", "sales_campaign", c.id, {})
+    return c
+
+
+async def final_check(db: AsyncSession, settings, row: MiaEmailOutbox, now: datetime) -> tuple[str, str] | None:
+    """Immediately before a LIVE campaign e-mail is handed to the mail server. None = send. Otherwise (action, reason):
+    action 'cancel' (will not clear by waiting) or 'hold' (try again later)."""
+    if not live_enabled(settings):
+        return "cancel", "live campaigns are switched off"
+    cl = (await db.execute(select(SalesCampaignLead).where(SalesCampaignLead.thread_id == row.thread_id))).scalar_one_or_none() \
+        if row.thread_id else None
+    c = await db.get(SalesCampaign, cl.campaign_id) if cl else None
+    if c is None or cl is None:
+        return "cancel", "campaign e-mail without its campaign"
+    if c.mode != "LIVE" or not c.live_authorised_at:
+        return "cancel", "campaign is not authorised for live sending"
+    if c.status == "CANCELLED":
+        return "cancel", "campaign was cancelled"
+    if c.status not in ("ACTIVE", "COMPLETED"):      # COMPLETED = nothing left to queue; what is queued still goes
+        return "hold", f"campaign is {c.status.lower()}"
+    if c.live_copy_sha256 != copy_fingerprint(c):
+        return "cancel", "campaign copy changed after it was authorised"
+    if cl.status in ("REPLIED", "UNSUBSCRIBED", "BOUNCED", "SUSPENDED", "SKIPPED_INELIGIBLE"):
+        return "cancel", f"lead is {cl.status.lower()}"
+    lead = await db.get(SalesLead, cl.lead_id)
+    st = await compliance.get_settings_row(db)
+    el = await compliance.email_eligibility(db, lead, now=now, settings=st, campaign=c, mode=c.mode, live_enabled=True)
+    if not el.eligible:
+        return ("cancel" if any(x in PERMANENT for x in el.codes) or "NO_LAWFUL_BASIS" in el.codes else "hold",
+                "not eligible: " + ",".join(el.codes))
+    recent = (await db.execute(select(func.count(MiaEmailOutbox.id)).where(
+        MiaEmailOutbox.kind == "CAMPAIGN", MiaEmailOutbox.status == "SENT", MiaEmailOutbox.to_hash == row.to_hash,
+        MiaEmailOutbox.sent_at >= now - timedelta(days=FREQUENCY_DAYS)))).scalar_one()
+    if recent:
+        return "hold", f"frequency limit: a campaign e-mail reached this address in the last {FREQUENCY_DAYS} days"
+    day_start = now.astimezone(SAST).replace(hour=0, minute=0, second=0, microsecond=0)
+    sent_today = (await db.execute(select(func.count(MiaEmailOutbox.id)).where(
+        MiaEmailOutbox.kind == "CAMPAIGN", MiaEmailOutbox.status == "SENT", MiaEmailOutbox.simulated.is_(False),
+        MiaEmailOutbox.sent_at >= day_start))).scalar_one()
+    if sent_today >= (await controls.get(db)).campaign_daily_email_cap:
+        return "hold", "daily campaign e-mail budget reached"
+    if not _sendable_now(now):
+        return "hold", "outside business hours"
+    return None

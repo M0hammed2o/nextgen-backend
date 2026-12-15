@@ -172,9 +172,16 @@ class Settings(BaseSettings):
     MIA_IMAP_USERNAME: str = ""
     MIA_IMAP_PASSWORD: str = ""
     MIA_AUTO_SEND_CATEGORIES: str = ""
+    # LIVE e-mail campaigns (campaign_mail.py, 0058h): needs this AND MIA_EMAIL_LIVE, plus a super-admin authorisation
+    # of each campaign's exact copy, plus the final pre-send check. Off until the owner approves a live campaign.
+    MIA_CAMPAIGNS_LIVE: bool = False
     MIA_FOLLOW_UP_DAYS: int = 3
     MIA_DAILY_SUMMARY_HOUR: int = 7
     MIA_CONSULTATION_REP_ID: str = ""
+    # Free-consultation length and the gap kept clear before and after it (admin_api/app/sales/consultations.py).
+    # Working hours come from the rep's sales_rep_working_hours (default Mon-Fri 09:00-17:00 SAST).
+    MIA_CONSULTATION_MINUTES: int = 30
+    MIA_CONSULTATION_BUFFER_MINUTES: int = 15
     # Lead research (admin_api/app/sales/research). Simulated source unless MIA_RESEARCH_LIVE: then only URLs the
     # owner submits are fetched (robots.txt honoured, size/time bounded); no search API, no purchased lists.
     MIA_RESEARCH_LIVE: bool = False

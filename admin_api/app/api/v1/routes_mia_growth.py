@@ -278,6 +278,27 @@ async def email_campaign_run(campaign_id: uuid.UUID, db: AsyncSession = Depends(
     return res
 
 
+@router.post("/campaigns/{campaign_id}/authorise-live")
+async def email_campaign_authorise_live(campaign_id: uuid.UUID, user: AuthUser = Depends(sales_admin), db: AsyncSession = Depends(get_db)):
+    """Owner's authorisation of THIS campaign's exact copy for live sending. Refused unless MIA_CAMPAIGNS_LIVE and
+    MIA_EMAIL_LIVE are set; even then every e-mail passes the final pre-send check."""
+    c = await _ecampaign(db, campaign_id, for_update=True)
+    try:
+        await campaign_mail.authorise_live(db, get_settings(), c, user.user_id, utc_now())
+    except campaign_mail.CampaignError as e:
+        _err(e)
+    await db.commit()
+    return campaign_out(c)
+
+
+@router.post("/campaigns/{campaign_id}/revoke-live")
+async def email_campaign_revoke_live(campaign_id: uuid.UUID, user: AuthUser = Depends(sales_admin), db: AsyncSession = Depends(get_db)):
+    c = await _ecampaign(db, campaign_id, for_update=True)
+    await campaign_mail.revoke_live(db, c, user.user_id, utc_now())
+    await db.commit()
+    return campaign_out(c)
+
+
 # ── AI, costs, failures, performance ───────────────────────────────────────
 
 @router.get("/ai/usage")

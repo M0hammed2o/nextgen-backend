@@ -310,7 +310,9 @@ class SalesCampaign(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __table_args__ = (
         CheckConstraint(_in("status", CAMPAIGN_STATUSES), name="status"),
         # Widening this needs a reviewed migration plus the pilot sign-off.
-        CheckConstraint("mode = 'SIMULATION'", name="simulation_only"),
+        # 0058h: LIVE only for an EMAIL campaign with a recorded authorisation of the exact copy (campaign_mail.py).
+        CheckConstraint("mode = 'SIMULATION' OR (mode = 'LIVE' AND channel = 'EMAIL' AND live_authorised_by_admin_user_id IS NOT NULL "
+                        "AND live_authorised_at IS NOT NULL AND live_copy_sha256 IS NOT NULL)", name="mode_gate"),
         CheckConstraint("max_attempts_per_lead BETWEEN 1 AND 3", name="attempts_range"),
         CheckConstraint("min_hours_between_attempts >= 24", name="min_gap"),
         CheckConstraint("budget_cap_cents >= 0", name="budget_nonneg"),
@@ -343,6 +345,10 @@ class SalesCampaign(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     follow_up_days: Mapped[int] = mapped_column(Integer, nullable=False, default=5, server_default="5")
     daily_send_cap: Mapped[int] = mapped_column(Integer, nullable=False, default=25, server_default="25")
     starts_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    live_authorised_by_admin_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("admin_users.id", ondelete="SET NULL"), nullable=True)
+    live_authorised_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    live_copy_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class SalesCampaignLead(Base, UUIDPrimaryKeyMixin):
@@ -376,7 +382,9 @@ class SalesCampaignLead(Base, UUIDPrimaryKeyMixin):
 class SalesCall(Base, UUIDPrimaryKeyMixin):
     __tablename__ = "sales_calls"
     __table_args__ = (
-        CheckConstraint("mode = 'SIMULATION'", name="simulation_only"),
+        # 0058h: LIVE only for an EMAIL campaign with a recorded authorisation of the exact copy (campaign_mail.py).
+        CheckConstraint("mode = 'SIMULATION' OR (mode = 'LIVE' AND channel = 'EMAIL' AND live_authorised_by_admin_user_id IS NOT NULL "
+                        "AND live_authorised_at IS NOT NULL AND live_copy_sha256 IS NOT NULL)", name="mode_gate"),
         CheckConstraint(_in("status", CALL_STATUSES), name="status"),
         CheckConstraint(f"outcome IS NULL OR {_in('outcome', CALL_OUTCOMES)}", name="outcome"),
         CheckConstraint(_in("review_status", REVIEW_STATUSES), name="review_status"),

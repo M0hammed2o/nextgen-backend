@@ -178,7 +178,9 @@ def campaign_out(c: SalesCampaign, counts: dict | None = None) -> dict:
             "daily_call_cap": c.daily_call_cap, "budget_cap_cents": c.budget_cap_cents, "spent_cents": c.spent_cents,
             "paused_reason": c.paused_reason, "created_at": _iso(c.created_at), "lead_counts": counts or {},
             "channel": c.channel, "sector": c.sector, "subject": c.subject, "intro": c.intro, "audience": c.audience,
-            "max_follow_ups": c.max_follow_ups, "follow_up_days": c.follow_up_days, "daily_send_cap": c.daily_send_cap}
+            "max_follow_ups": c.max_follow_ups, "follow_up_days": c.follow_up_days, "daily_send_cap": c.daily_send_cap,
+            "live_authorised_at": _iso(getattr(c, "live_authorised_at", None)),
+            "live_authorised_by": str(c.live_authorised_by_admin_user_id) if getattr(c, "live_authorised_by_admin_user_id", None) else None}
 
 
 def settings_out(st) -> dict:

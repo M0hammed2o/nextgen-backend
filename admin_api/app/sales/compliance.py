@@ -336,16 +336,26 @@ async def is_suppressed(db: AsyncSession, lead: SalesLead) -> list[str]:
 
 
 async def email_eligibility(db: AsyncSession, lead: SalesLead, *, now: datetime, settings: SalesSettings,
-                            campaign: SalesCampaign | None = None, mode: str = "SIMULATION") -> Eligibility:
+                            campaign: SalesCampaign | None = None, mode: str = "SIMULATION",
+                            live_enabled: bool = False) -> Eligibility:
     """May Mia send this lead a marketing e-mail? POPIA s69: only with verified EMAIL consent (or an existing-customer
-    basis recorded as consent). A published address is never consent. SIMULATION may only reach synthetic leads."""
+    basis recorded as consent). A published address is never consent. SIMULATION may only reach synthetic leads.
+    LIVE (0058h) additionally needs the deployment switch (live_enabled = MIA_CAMPAIGNS_LIVE and MIA_EMAIL_LIVE) and a
+    recorded authorisation on the campaign, and never reaches a synthetic lead."""
     codes: list[str] = []
     if settings.emergency_stop:
         codes.append("EMERGENCY_STOP")
     if campaign is not None and campaign.status != "ACTIVE":
         codes.append("CAMPAIGN_NOT_ACTIVE")
-    if mode != "SIMULATION":
+    if mode not in ("SIMULATION", "LIVE"):
         codes.append("LIVE_MODE_NOT_AVAILABLE")
+    if mode == "LIVE":
+        if not live_enabled:
+            codes.append("LIVE_NOT_ENABLED")
+        if campaign is not None and not (campaign.live_authorised_at and campaign.live_copy_sha256):
+            codes.append("LIVE_NOT_AUTHORISED")
+        if lead.is_synthetic:
+            codes.append("SYNTHETIC_IN_LIVE")
     if mode == "SIMULATION" and not lead.is_synthetic:
         codes.append("REAL_LEAD_IN_SIMULATION")
     if not lead.email_hash:

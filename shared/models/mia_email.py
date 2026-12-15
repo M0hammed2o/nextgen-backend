@@ -29,7 +29,7 @@ CATEGORIES = (
 )
 THREAD_STATUSES = ("OPEN", "AWAITING_REVIEW", "ESCALATED", "WAITING_CUSTOMER", "CLOSED", "SUPPRESSED")
 DIRECTIONS = ("IN", "OUT")
-OUTBOX_KINDS = ("REPLY", "FOLLOW_UP", "FOUNDER_NOTIFICATION", "DAILY_SUMMARY", "CAMPAIGN")
+OUTBOX_KINDS = ("REPLY", "FOLLOW_UP", "FOUNDER_NOTIFICATION", "DAILY_SUMMARY", "CAMPAIGN", "REMINDER")
 OUTBOX_STATUSES = ("DRAFT", "APPROVED", "SENT", "FAILED", "CANCELLED", "BOUNCED")
 CONSULTATION_STATUSES = ("REQUESTED", "SLOTS_PROPOSED", "CONFIRMED", "DECLINED", "CANCELLED")
 
@@ -129,6 +129,7 @@ class MiaConsultationRequest(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     confirmed_start_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     confirmed_by_admin_user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     note_enc: Mapped[str | None] = mapped_column(Text)
+    appointment_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sales_appointments.id", ondelete="SET NULL"))  # 0058h
 
 
 class MiaMailboxState(Base):

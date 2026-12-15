@@ -41,8 +41,12 @@ class ThreadStatusBody(BaseModel):
 
 
 class ConfirmBody(BaseModel):
-    start_at: datetime
+    start_at: datetime | None = None
     note: str | None = Field(None, max_length=2000)
+    customer_confirmed: bool = False          # the customer chose / agreed to this time (required to confirm or move)
+    own_calendar_checked: bool = False        # required while no calendar is connected
+    meeting_format: Literal["VIDEO", "PHONE", "IN_PERSON"] = "VIDEO"
+    reason: str | None = Field(None, max_length=300)
 
 
 class SimulateBody(BaseModel):
@@ -157,27 +161,39 @@ async def list_consultations(db: AsyncSession = Depends(get_db)):
     rows = (await db.execute(select(MiaConsultationRequest).order_by(MiaConsultationRequest.created_at.desc()).limit(200))).scalars().all()
     return {"data": [{"id": str(r.id), "thread_id": str(r.thread_id), "lead_id": str(r.lead_id) if r.lead_id else None,
                       "status": r.status, "proposed_slots": r.proposed_slots or [],
-                      "confirmed_start_at": r.confirmed_start_at.isoformat() if r.confirmed_start_at else None} for r in rows]}
+                      "confirmed_start_at": r.confirmed_start_at.isoformat() if r.confirmed_start_at else None,
+                      "appointment_id": str(r.appointment_id) if r.appointment_id else None} for r in rows]}
 
 
 @router.post("/consultations/{cid}/{action}")
-async def consultation_action(cid: uuid.UUID, action: Literal["confirm", "decline", "cancel"], body: ConfirmBody | None = None,
-                              user: AuthUser = Depends(sales_admin), db: AsyncSession = Depends(get_db)):
-    r = await db.get(MiaConsultationRequest, cid)
+async def consultation_action(cid: uuid.UUID, action: Literal["confirm", "reschedule", "decline", "cancel"],
+                              body: ConfirmBody | None = None, user: AuthUser = Depends(sales_admin), db: AsyncSession = Depends(get_db)):
+    from admin_api.app.sales import consultations
+    r = (await db.execute(select(MiaConsultationRequest).where(MiaConsultationRequest.id == cid).with_for_update())).scalar_one_or_none()
     if r is None:
         raise NotFoundError("Consultation request not found")
-    if r.status in ("CONFIRMED", "DECLINED", "CANCELLED") and action != "cancel":
-        raise AppError("ALREADY_DECIDED", f"This request is already {r.status.lower()}", 409)
+    body = body or ConfirmBody()
+    st, now, sim = get_settings(), utc_now(), not live_configured(get_settings())
+    if action in ("confirm", "reschedule") and body.start_at is None:
+        raise AppError("START_REQUIRED", "Give the agreed start time", 422)
     if action == "confirm":
-        if body is None:
-            raise AppError("START_REQUIRED", "Give the agreed start time", 422)
-        r.status, r.confirmed_start_at, r.confirmed_by_admin_user_id = "CONFIRMED", body.start_at, user.user_id
+        await consultations.confirm(db, st, r, start=body.start_at, actor=user.user_id, now=now, simulated=sim,
+                                    customer_confirmed=body.customer_confirmed, own_calendar_checked=body.own_calendar_checked,
+                                    meeting_format=body.meeting_format)
         r.note_enc = identity.enc(body.note) if body.note else r.note_enc
+    elif action == "reschedule":
+        await consultations.reschedule(db, st, r, start=body.start_at, actor=user.user_id, now=now, simulated=sim,
+                                       customer_confirmed=body.customer_confirmed)
+    elif action == "cancel":
+        await consultations.cancel(db, st, r, actor=user.user_id, now=now, reason=body.reason, simulated=sim)
     else:
-        r.status = "DECLINED" if action == "decline" else "CANCELLED"
-    audit(db, user.user_id, f"mail.consultation_{action}", "mia_consultation_request", r.id, {})
+        if r.status in ("CONFIRMED", "DECLINED", "CANCELLED"):
+            raise AppError("ALREADY_DECIDED", f"This request is already {r.status.lower()}", 409)
+        r.status = "DECLINED"
+        audit(db, user.user_id, "mail.consultation_decline", "mia_consultation_request", r.id, {})
     await db.commit()
-    return {"id": str(r.id), "status": r.status}
+    return {"id": str(r.id), "status": r.status, "appointment_id": str(r.appointment_id) if r.appointment_id else None,
+            "confirmed_start_at": r.confirmed_start_at.isoformat() if r.confirmed_start_at else None}
 
 
 @router.post("/simulate-inbound")

@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import delete, func, select, text, update
@@ -492,16 +492,31 @@ async def test_registry_import_dry_run_then_apply(db, clean):
     assert audit and "5550501" not in json.dumps(audit)
 
 
-# ── The simulation-only guarantee is untouched ───────────────────────────────
+# ── The simulation-only guarantee: calls untouched; campaigns LIVE only with a recorded e-mail authorisation (0058h) ──
 
 async def test_simulation_only_constraints_are_unchanged(db, clean):
     defs = dict((await db.execute(text(
         "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname IN "
-        "('ck_sales_campaigns_simulation_only', 'ck_sales_calls_simulation_only')"))).all())
-    assert set(defs) == {"ck_sales_campaigns_simulation_only", "ck_sales_calls_simulation_only"}
-    assert all(d == "CHECK (((mode)::text = 'SIMULATION'::text))" for d in defs.values()), defs
+        "('ck_sales_campaigns_simulation_only', 'ck_sales_calls_simulation_only', 'ck_sales_campaigns_mode_gate')"))).all())
+    assert set(defs) == {"ck_sales_calls_simulation_only", "ck_sales_campaigns_mode_gate"}
+    assert defs["ck_sales_calls_simulation_only"] == "CHECK (((mode)::text = 'SIMULATION'::text))"
     lead = await _lead(db)
     with pytest.raises(DBAPIError):
         await db.execute(text("INSERT INTO sales_calls (id, lead_id, mode, provider, status, review_status, cost_basis) "
                               "SELECT gen_random_uuid(), :l, 'LIVE', 'x', 'DIALING', 'NONE', 'ESTIMATED'"), {"l": lead.id})
     await db.rollback()
+    ins = ("INSERT INTO sales_campaigns (id, name, mode, status, channel, max_attempts_per_lead, min_hours_between_attempts, "
+           "daily_call_cap, budget_cap_cents, spent_cents, audience, max_follow_ups, follow_up_days, daily_send_cap, "
+           "live_authorised_by_admin_user_id, live_authorised_at, live_copy_sha256, created_at, updated_at) "
+           "VALUES (gen_random_uuid(), 'x', :mode, 'DRAFT', :ch, 1, 48, 0, 0, 0, '{}', 1, 5, 10, :by, :at, :h, now(), now())")
+    admin = (await db.execute(text("SELECT id FROM admin_users LIMIT 1"))).scalar_one_or_none()
+    full = {"by": admin, "at": datetime.now(timezone.utc), "h": "0" * 64}
+    for mode, ch, auth in (("LIVE", "EMAIL", {"by": None, "at": None, "h": None}),      # no authorisation
+                           ("LIVE", "EMAIL", full | {"h": None}),                     # no copy fingerprint
+                           ("LIVE", "CALL", full)):                                    # calls never go live
+        with pytest.raises(DBAPIError, match="ck_sales_campaigns_mode_gate"):
+            await db.execute(text(ins), {"mode": mode, "ch": ch, **auth})
+        await db.rollback()
+    if admin is not None:                                                             # the one valid LIVE shape
+        await db.execute(text(ins), {"mode": "LIVE", "ch": "EMAIL", **full})
+        await db.rollback()

@@ -10,7 +10,7 @@ import pytest
 from cryptography.fernet import Fernet
 from sqlalchemy import delete, select
 
-from admin_api.app.sales import campaign_mail, controls, service
+from admin_api.app.sales import campaign_mail, controls, identity, service
 from admin_api.app.sales.mail import engine
 from admin_api.app.sales.mail.providers import SimulatedMailbox, SimulatedSender
 from backend.app.core import crypto
@@ -197,3 +197,148 @@ async def test_daily_cap_limits_campaign_email(db, clean):
     assert r["queued"] == 1 and r["reason"] == "daily e-mail cap reached"
     rep = await campaign_mail.report(db, c)
     assert rep["simulated"] is True and rep["leads"]["QUEUED"] == 3
+
+
+# ── LIVE campaigns (0058h): gated, authorised copy, final pre-send check. A fake LIVE sender: nothing leaves. ──
+
+class LiveSender:
+    simulated = False
+
+    def __init__(self):
+        self.sent = []
+
+    async def send(self, msg):
+        self.sent.append(msg)
+
+
+LIVE = dict(MIA_CAMPAIGNS_LIVE=True, MIA_EMAIL_LIVE=True)
+
+
+async def _real_consented_lead(db, email, name):
+    """A real lead with EMAIL consent recorded by one admin and verified by ANOTHER (the four-eyes rule)."""
+    from admin_api.app.sales.service import create_lead
+    from tests.integration.test_sales_assistant_realdb import _admin
+    recorder, verifier = await _admin(db), await _admin(db)
+    lead = await create_lead(db, {"business_name": name, "email": email, "city": "Durban", "source": "INBOUND_ENQUIRY"}, None)
+    db.add(SalesConsentRecord(lead_id=lead.id, channel="EMAIL", basis="EXPRESS_CONSENT", status="GRANTED", evidence_type="OTHER",
+                              evidence_reference_enc=identity.enc("test form"), obtained_at=NOW - timedelta(days=1),
+                              expires_at=NOW + timedelta(days=300), verified_at=NOW,
+                              recorded_by_admin_user_id=recorder.id, verified_by_admin_user_id=verifier.id))
+    lead.status = "CONTACT_PERMITTED"
+    await db.flush()
+    return lead
+
+
+@pytest.fixture
+async def live_clean(db):
+    from shared.models.admin import AdminUser
+    yield
+    await db.execute(delete(SalesCampaignLead))
+    await db.execute(delete(SalesCampaign))
+    await db.execute(delete(SalesConsentRecord))
+    await db.execute(delete(SalesLead).where(SalesLead.business_name.like("LiveTest %")))
+    await db.execute(delete(AdminUser).where(AdminUser.email.like("sales-it-%")))
+    await db.commit()
+
+
+async def _live_campaign(db, st, leads, **kw):
+    from tests.integration.test_sales_assistant_realdb import _admin
+    admin = await _admin(db)
+    c = await campaign_mail.create(db, {"name": "Live test", "sector": "INVENTORY", "max_follow_ups": 1, **kw}, None)
+    await campaign_mail.authorise_live(db, st, c, admin.id, NOW)
+    res = await campaign_mail.add_leads(db, c, [l.id for l in leads], None, NOW)
+    assert res["added"] == len(leads), res
+    await service.transition_campaign(db, c, "start", None, None)
+    await db.commit()
+    return c, admin
+
+
+async def test_live_authorisation_needs_the_deployment_switches(db, clean, live_clean):
+    from tests.integration.test_sales_assistant_realdb import _admin
+    admin = await _admin(db)
+    c = await campaign_mail.create(db, {"name": "x", "sector": "INVENTORY"}, None)
+    for st in (settings(), settings(MIA_CAMPAIGNS_LIVE=True), settings(MIA_EMAIL_LIVE=True)):
+        with pytest.raises(campaign_mail.CampaignError) as e:
+            await campaign_mail.authorise_live(db, st, c, admin.id, NOW)
+        assert e.value.code == "LIVE_NOT_ENABLED"
+    assert c.mode == "SIMULATION"
+
+
+async def test_authorised_live_campaign_reaches_a_consented_real_lead_once(db, clean, live_clean):
+    st = settings(**LIVE)
+    lead = await _real_consented_lead(db, "buyer@livetest.example.co.za", "LiveTest Wholesale")
+    c, _ = await _live_campaign(db, st, [lead])
+    assert c.mode == "LIVE" and len(c.live_copy_sha256) == 64 and c.live_authorised_at
+    r = await campaign_mail.run(db, st, NOW)
+    await db.commit()
+    cl = (await db.execute(select(SalesCampaignLead).where(SalesCampaignLead.campaign_id == c.id))).scalar_one()
+    assert r["queued"] == 1, (r, cl.status, cl.last_eligibility_codes)
+    [row] = (await db.execute(select(MiaEmailOutbox).where(MiaEmailOutbox.kind == "CAMPAIGN"))).scalars().all()
+    assert row.simulated is False
+    out = LiveSender()
+    res = await engine.send_due(db, st, out, NOW)
+    assert res["sent"] == 1 and [m["To"] for m in out.sent] == ["buyer@livetest.example.co.za"]
+    assert out.sent[0]["List-Unsubscribe"] and "AI assistant" in out.sent[0].get_content()
+
+
+@pytest.mark.parametrize("change", ["copy_changed", "switch_off", "suppressed", "consent_withdrawn", "unsubscribed", "paused_campaign",
+                                    "cancelled_campaign"])
+async def test_final_check_stops_a_queued_live_email(db, clean, live_clean, change):
+    st = settings(**LIVE)
+    lead = await _real_consented_lead(db, "ops@livetest.example.co.za", "LiveTest Supplies")
+    c, _ = await _live_campaign(db, st, [lead])
+    await campaign_mail.run(db, st, NOW)
+    await db.commit()
+    [row] = (await db.execute(select(MiaEmailOutbox).where(MiaEmailOutbox.kind == "CAMPAIGN"))).scalars().all()
+    send_st = st
+    if change == "copy_changed":
+        c.intro = "A new opening line nobody authorised."
+    elif change == "switch_off":
+        send_st = settings(MIA_CAMPAIGNS_LIVE=False, MIA_EMAIL_LIVE=True)
+    elif change == "suppressed":
+        await service.add_suppression(db, phone=None, email="ops@livetest.example.co.za", reason="OPT_OUT_REQUEST", note="t", actor=None)
+    elif change == "consent_withdrawn":
+        for rec in (await db.execute(select(SalesConsentRecord).where(SalesConsentRecord.lead_id == lead.id))).scalars():
+            rec.status = "WITHDRAWN"
+    elif change == "unsubscribed":
+        cl = (await db.execute(select(SalesCampaignLead).where(SalesCampaignLead.campaign_id == c.id))).scalar_one()
+        cl.status = "UNSUBSCRIBED"
+    elif change == "paused_campaign":
+        await service.transition_campaign(db, c, "pause", "owner paused", None)
+    elif change == "cancelled_campaign":
+        await service.transition_campaign(db, c, "cancel", "owner cancelled", None)
+    await db.commit()
+    out = LiveSender()
+    res = await engine.send_due(db, send_st, out, NOW)
+    assert out.sent == [] and res["sent"] == 0
+    await db.refresh(row)
+    if change == "paused_campaign":
+        assert row.status == "APPROVED" and row.next_attempt_at > NOW            # held, not lost
+    else:
+        assert row.status == "CANCELLED" and row.last_error
+
+
+async def test_frequency_limit_holds_a_second_campaign_to_the_same_address(db, clean, live_clean):
+    st = settings(**LIVE)
+    lead = await _real_consented_lead(db, "freq@livetest.example.co.za", "LiveTest Freq")
+    await _live_campaign(db, st, [lead])
+    await campaign_mail.run(db, st, NOW)
+    await db.commit()
+    out = LiveSender()
+    assert (await engine.send_due(db, st, out, NOW))["sent"] == 1
+    await _live_campaign(db, st, [lead], name="Second")
+    await campaign_mail.run(db, st, NOW + timedelta(hours=1))
+    await db.commit()
+    res = await engine.send_due(db, st, out, NOW + timedelta(hours=1))
+    assert res["sent"] == 0 and res["held"] == 1 and len(out.sent) == 1
+
+
+async def test_synthetic_leads_never_join_a_live_campaign(db, clean, live_clean):
+    st = settings(**LIVE)
+    from tests.integration.test_sales_assistant_realdb import _admin
+    admin = await _admin(db)
+    c = await campaign_mail.create(db, {"name": "x", "sector": "INVENTORY", "max_follow_ups": 0}, None)
+    await campaign_mail.authorise_live(db, st, c, admin.id, NOW)
+    synth = await service.seed_synthetic_leads(db, count=1, product="POS", actor=None)
+    res = await campaign_mail.add_leads(db, c, [synth[0].id], None, NOW)
+    assert res["added"] == 0 and "SYNTHETIC_IN_LIVE" in res["skipped"][0]["codes"]
