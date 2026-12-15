@@ -20,9 +20,12 @@ This is the single running record for the Mia programme. Update it at the end of
 |---|---|---|---|---|
 | 1 | Production website regression | **Done** (above) | – | live checks above |
 | 2 | Contact form | **Built, release-prepped, not deployed** (PR #13) | backend `feat/mia-contact` `1c423da`; website `90d4019` (form) + `legal/privacy-2.1` `fbc3a57` (draft policy) | full suite 3854/0/90; contact unit 22 + isolation 2 + router 14; real-DB 10 (incl. concurrency + RLS); website 133/133; browser E2E pass |
-| 3 | Existing Mia branch integration | **Ported (backend), not deployed** | backend `feat/mia-port` (stacked on `feat/mia-contact`) | Mia unit 330 pass; Mia real-DB 141 pass / 4 fail (pre-existing date-bound, identical on 139e433) / 3 skipped (RC-only AI-email integration) |
-| 4–8 | Email agent, AI replies, consultations, lead research, campaigns | Not started | – | – |
-| 9 | Dashboard | Not started (UI exists on admin `feat/sales-assistant-ui` `0ba8155`, simulation only) | – | – |
+| 3 | Existing Mia branch integration | **Ported (backend), not deployed** | backend `feat/mia-port` `8ddbd98` (stacked on `feat/mia-contact`) | see 2026-12-15 below |
+| 3a | Hardening (BUG-0294, shared suppression, RLS, BUG-0293 remediation, send reliability) | **Done locally, not deployed** | backend `feat/mia-hardening` `07dd400`, `81a567c`, `305d8d9` | see 2026-12-15 below |
+| 4–6 | Email management (IMAP, threading, classification, grounded drafts, consultations, notifications, follow-ups, bounces, unsubscribe, daily summary) | **Built, simulation only, not deployed** | `feat/mia-hardening` `c284185` | unit 33 + real-DB 12 |
+| 7 | Lead research (8 sectors, public sources) | Not started | – | – |
+| 8 | Campaign automation | Existing Mia campaigns are simulation-only (calls); email campaigns not started | – | – |
+| 9 | Dashboard | Backend API done (Mia + `/mail/*`); UI not ported (admin `feat/sales-assistant-ui` `0ba8155` is mixed with RC UI) | – | – |
 | 10 | Voice | Not started (Mia's voice/telephony modules are mocks) | – | – |
 | 11 | Integration and controlled release | Not started | – | – |
 
@@ -97,6 +100,49 @@ Then extend it with a real email channel next to its simulated call channel, kee
 - **Pre-existing defect (BUG-0294):** 4 Mia real-DB tests hard-code dates around 2026-12-01, while the database stamps `now()`. Since 2026-12-14 they fail, and they fail the same way on `139e433`. Fix: inject a clock or move the fixtures to dates relative to today.
 - **Admin UI:** `feat/sales-assistant-ui` `0ba8155` is mixed with release-candidate UI (events, organisations, and others). It needs the same selective port, which is scheduled with Phase 9 (dashboard).
 
+## 2026-12-15: hardening and email management (branch `feat/mia-hardening`, stacked on `feat/mia-port`)
+
+| Commit | What |
+|---|---|
+| `07dd400` | **BUG-0294 fixed.** `T0` is now the next Tuesday at least 7 days ahead with two holiday-free weeks, derived from the real clock; every hard-coded December 2026 date is `T0`-relative. No assertion removed or weakened. **One shared do-not-contact list:** `admin_api/app/services/ai_email_suppression.py` ported with its wiring in AI Email Outreach (send list, send-eligibility, import-confirm). The 3 previously skipped tests now run and pass. |
+| `81a567c` | `0058d_sales_rls`: RLS + API-role revoke on all 13 `sales_*` tables. `0058e_platform_rls`: the BUG-0293 remediation for every other `public` table, view and sequence, with a pre-flight that refuses unless the app role owns the tables or bypasses RLS. `docs/SUPABASE_DATA_API_AUDIT.md`: read-only production check, dependencies, rollback. |
+| `305d8d9` | Contact-form sending: lease-claimed, per-email commit, stable Message-ID, 45 s run budget. At-least-once, not exactly-once. |
+| `c284185` | Mia email management, `0058f_mia_email` (see below). |
+
+### What Mia's email engine does (`admin_api/app/sales/mail/`)
+
+- Read-only IMAP (UID, `BODY.PEEK`, UIDVALIDITY); Message-ID de-duplication; threading by `In-Reply-To`/`References` only. A reply into a thread from a different address is escalated.
+- A rule classifier always runs. A model may refine the result but can never remove an escalation. No model is called by default.
+- Permissions are fixed per category in code. Pricing, support, partnership, legal, complaint, rescheduling, unclear, possible injection, and anyone on the do-not-contact list go to a person.
+- Drafts are knowledge-grounded and say Mia is an AI. They contain no prices and no invented times.
+- An outbound guard checks every draft for prices, claims the knowledge base doesn't back, foreign links or addresses, secret-like strings, and a missing AI disclosure.
+- Every customer email waits for a super-admin's approval unless `MIA_AUTO_SEND_CATEGORIES` lists its category (default: empty).
+- Unsubscribe and permanent bounces go to the shared `sales_suppressions` list. The list is re-checked at approval and again at send.
+- Other behaviour:
+  - one follow-up per conversation, approved by a person and cancelled when the person replies;
+  - consultation requests, with times only from a configured rep calendar;
+  - founder notifications;
+  - a daily summary at 07:00 Africa/Johannesburg.
+- Super-admin routes under `/v1/admin/sales-assistant/mail/*`. Lists never decrypt; detail reads are audited.
+- The worker cron (every 2 minutes) does nothing unless `MIA_EMAIL_ENABLED` and `SALES_ASSISTANT_ENABLED` are both on. Each run is bounded to 50 messages and 45 s.
+
+### Test results (local Postgres 16; Supabase roles and default grants emulated; run as a non-superuser, non-BYPASSRLS owner, as on Supabase)
+
+- Unit suite: 4230 passed, 0 failed, 90 skipped.
+- Integration suite: 398 passed + 1 skipped (btree_gist fallback). The first run had 1 failure: a probe table I created by hand for the refusal test. After dropping it, the RLS file passes 4/4.
+- Migrations `0058` → `0058f`: down and up clean.
+- Not tested: real IMAP or SMTP (no credentials); a real Supabase project; production.
+
+### Reconciliation with the release candidate
+
+The RC (`integration/release-hardening`) branches from `0058` with `0059`–`0087`. These branches add `0058a`–`0058f` on the same parent. When the RC merges, add one Alembic merge revision joining both heads. The RC's own `0088`/`0089` are the originals of `0058b`/`0058c`; those must **not** be applied twice. Drop them from the RC (the schema is identical) or make them no-ops when the tables exist. After the merge, re-run `0058e`'s check (`tests/integration/test_platform_rls_realdb.py`), because RC tables created after `0058e` will not have RLS unless their migrations add it.
+
+### Owner decisions open (email)
+
+- Acknowledgement `Reply-To` is `info@`, so customer replies to the acknowledgement go to the founder, not to Mia. Change it to `mia@` only if Mia should handle those replies.
+- `MIA_AUTO_SEND_CATEGORIES`: keep empty (a person approves everything) until you have reviewed real drafts.
+- `MIA_CONSULTATION_REP_ID`: whose calendar Mia may offer times from (none = Mia never proposes times).
+
 ## Migration chain note
 
 Production is at `0058`; these branches add `0058a` (contact) and `0058b`/`0058c` (Mia). The release candidate also branches from `0058` (`0059`–`0087`). Whichever merges second needs an Alembic merge revision, because `start.sh` runs `upgrade head`, which fails with two heads. Both sides only add tables or columns, so merge order is free.
@@ -113,13 +159,23 @@ Production is at `0058`; these branches add `0058a` (contact) and `0058b`/`0058c
 | `TURNSTILE_SECRET_KEY` | blank | Optional bot check (needs a matching `VITE_TURNSTILE_SITE_KEY` in the website build) |
 | `MIA_SMTP_HOST` / `_PORT` / `_USERNAME` / `_PASSWORD` | `smtp.migadu.com` / 465 / blank / blank | Mia outbound mail |
 | `MIA_FROM_ADDRESS` / `MIA_FROM_NAME` | `mia@…` / "Mia, NextGen Intelligence AI assistant" | Sender identity |
+| `MIA_EMAIL_ENABLED` | false | Worker runs the Mia email cycle (worker service) |
+| `MIA_EMAIL_LIVE` | false | Real IMAP/SMTP instead of the simulated mailbox (owner approval) |
+| `MIA_IMAP_HOST` / `_PORT` / `_USERNAME` / `_PASSWORD` | `imap.migadu.com` / 993 / blank / blank | Mia inbox (password = Render secret, worker only) |
+| `MIA_AUTO_SEND_CATEGORIES` | blank | Categories Mia may send without approval (blank = none) |
+| `MIA_FOLLOW_UP_DAYS` / `MIA_DAILY_SUMMARY_HOUR` | 3 / 7 | Follow-up delay (business days); summary hour (SAST) |
+| `MIA_CONSULTATION_REP_ID` | blank | Admin user whose calendar hours Mia may offer |
 
 ## Operating cost estimate (contact form)
 
 No new services. Each enquiry costs one DB insert, two SMTP sends and no AI calls. The worker cron does no work at all when disabled, and a single indexed query per minute when enabled. **Derived:** negligible against the existing Starter instance and the Supabase plan.
 
+## Operating cost estimate (email engine)
+
+No new services and no AI calls (rule classifier, template drafts). With `MIA_EMAIL_ENABLED`, the worker does one IMAP poll and a few indexed queries every 2 minutes. Migadu IMAP/SMTP is included in the existing mailbox plan (**Likely**: confirm the plan's limits in Migadu). **Derived:** negligible on the Starter instance. A model classifier, if approved later, would be the first per-email cost.
+
 ## Known limitations
 
-- No reply handling yet; inbound IMAP is Phase 4. Replies to Mia's acknowledgement go to `info@` (Reply-To).
-- No unsubscribe link yet. Acknowledgements are transactional, not marketing. Marketing sends must wait for the Phase 8 suppression and unsubscribe handling.
+- Inbound handling exists in simulation only (`c284185`). Replies to the contact-form acknowledgement still go to `info@` (Reply-To), an owner decision.
+- Mia's replies carry `List-Unsubscribe` (mailto) and an unsubscribe line. Email marketing campaigns are still not built.
 - The founder notification goes to `info@`. The owner's personal address was not supplied.
