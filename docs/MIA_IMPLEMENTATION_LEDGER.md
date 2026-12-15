@@ -108,6 +108,7 @@ Then extend it with a real email channel next to its simulated call channel, kee
 | `81a567c` | `0058d_sales_rls`: RLS + API-role revoke on all 13 `sales_*` tables. `0058e_platform_rls`: the BUG-0293 remediation for every other `public` table, view and sequence, with a pre-flight that refuses unless the app role owns the tables or bypasses RLS. `docs/SUPABASE_DATA_API_AUDIT.md`: read-only production check, dependencies, rollback. |
 | `305d8d9` | Contact-form sending: lease-claimed, per-email commit, stable Message-ID, 45 s run budget. At-least-once, not exactly-once. |
 | `c284185` | Mia email management, `0058f_mia_email` (see below). |
+| `49fe353` | Fixes from an independent security review (read-only reviewer agent): forged bounces can no longer suppress anyone; size and time bounds on inbound mail; founder notifications capped at 3 per sender per day; spoofed thread replies change nothing; mail claiming to be from Mia is escalated; 0058e pre-flight ignores extension-owned tables. 7 regression tests. Unit 4232/0; Mia mail + RLS real-DB 56/0. |
 
 ### What Mia's email engine does (`admin_api/app/sales/mail/`)
 
