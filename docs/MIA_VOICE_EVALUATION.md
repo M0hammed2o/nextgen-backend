@@ -159,4 +159,4 @@ costs.py's Twilio ZA rate (0.0499) is correct. The earlier advice to change it t
 `run_call(..., inbound=True)` answers through `Telephony.accept()` and never dials. `LeadContext.inbound` makes Mia open with
 "thank you for calling NextGen Intelligence. I'm Mia, an AI assistant", the recording notice, and the offer of a person. She then goes straight to discovery.
 Caller ID can be spoofed, so Mia never reads back anything from a prior lead on an inbound call. A live SIP adapter must implement
-`accept(call_ref)` alongside `dial()`. The provider-neutral contract for both is `telephony.Telephony`. No number has been bought, and no real call has been made.
+`accept(call_ref)` alongside `dial()`. The provider-neutral contract for both is `telephony.OutboundTelephony`, which now also declares `accept`. No number has been bought, and no real call has been made.
