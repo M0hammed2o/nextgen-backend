@@ -151,13 +151,15 @@ async def confirm(db: AsyncSession, settings, r: MiaConsultationRequest, *, star
 
 
 async def reschedule(db: AsyncSession, settings, r: MiaConsultationRequest, *, start: datetime, actor: uuid.UUID, now: datetime,
-                     customer_confirmed: bool, simulated: bool = True) -> SalesAppointment:
+                     customer_confirmed: bool, own_calendar_checked: bool = False, simulated: bool = True) -> SalesAppointment:
     if not customer_confirmed:
         raise AppError("CUSTOMER_CONFIRMATION_REQUIRED", "Move it only to a time the customer has agreed to", 422)
     if r.status != "CONFIRMED" or r.appointment_id is None:
         raise AppError("NOT_CONFIRMED", "Only a confirmed consultation can be rescheduled", 409)
     rep = rep_id(settings)
     calendar = cal.get_calendar(cal.default_calendar_name())
+    if not calendar.connected and not own_calendar_checked:
+        raise AppError("CHECK_OWN_CALENDAR", "No calendar is connected: confirm that you checked your own calendar", 422)
     await cal.lock_rep(db, rep)
     if not await buffer_clear(db, calendar, rep, start, settings, ignore=r.appointment_id):
         raise AppError("SLOT_UNAVAILABLE", "That time is too close to another meeting (buffer)", 409, details={"reason": "BUFFER"})

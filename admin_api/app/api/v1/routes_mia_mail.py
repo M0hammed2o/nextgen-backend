@@ -183,7 +183,7 @@ async def consultation_action(cid: uuid.UUID, action: Literal["confirm", "resche
         r.note_enc = identity.enc(body.note) if body.note else r.note_enc
     elif action == "reschedule":
         await consultations.reschedule(db, st, r, start=body.start_at, actor=user.user_id, now=now, simulated=sim,
-                                       customer_confirmed=body.customer_confirmed)
+                                       customer_confirmed=body.customer_confirmed, own_calendar_checked=body.own_calendar_checked)
     elif action == "cancel":
         await consultations.cancel(db, st, r, actor=user.user_id, now=now, reason=body.reason, simulated=sim)
     else:

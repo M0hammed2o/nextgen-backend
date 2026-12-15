@@ -342,3 +342,64 @@ async def test_synthetic_leads_never_join_a_live_campaign(db, clean, live_clean)
     synth = await service.seed_synthetic_leads(db, count=1, product="POS", actor=None)
     res = await campaign_mail.add_leads(db, c, [synth[0].id], None, NOW)
     assert res["added"] == 0 and "SYNTHETIC_IN_LIVE" in res["skipped"][0]["codes"]
+
+
+# ── Security review 2026-12-15: M1 (edited copy), M2 (revoke/re-authorise), M3 (concurrent sends) ─────────────────
+
+async def _queued_live(db):
+    st = settings(**LIVE)
+    lead = await _real_consented_lead(db, "sec@livetest.example.co.za", "LiveTest Security")
+    c, admin = await _live_campaign(db, st, [lead])
+    await campaign_mail.run(db, st, NOW)
+    await db.commit()
+    [row] = (await db.execute(select(MiaEmailOutbox).where(MiaEmailOutbox.kind == "CAMPAIGN"))).scalars().all()
+    return st, c, admin, row
+
+
+async def test_campaign_email_body_cannot_be_edited_on_approval(db, clean, live_clean):
+    from backend.app.core.errors import AppError
+    _, _, admin, row = await _queued_live(db)
+    row.status = "DRAFT"
+    await db.commit()
+    with pytest.raises(AppError) as e:
+        await engine.approve(db, row, admin.id, NOW, body="Different words nobody authorised.", acknowledge_flags=True)
+    assert e.value.code == "CAMPAIGN_COPY_LOCKED"
+
+
+async def test_live_email_with_acknowledged_safety_flags_is_not_sent(db, clean, live_clean):
+    st, _, _, row = await _queued_live(db)
+    row.guard_flags = ["PRICE_FIGURE"]
+    await db.commit()
+    out = LiveSender()
+    res = await engine.send_due(db, st, out, NOW)
+    await db.refresh(row)
+    assert out.sent == [] and res["sent"] == 0 and row.status == "CANCELLED"
+
+
+async def test_revoke_cancels_queued_mail_so_reauthorising_cannot_release_it(db, clean, live_clean):
+    st, c, admin, row = await _queued_live(db)
+    await campaign_mail.revoke_live(db, c, admin.id, NOW)
+    await db.commit()
+    await db.refresh(row)
+    assert row.status == "CANCELLED"
+    await service.transition_campaign(db, c, "pause", "re-authorising", None)
+    await campaign_mail.authorise_live(db, st, c, admin.id, NOW)
+    await service.transition_campaign(db, c, "resume", None, None)
+    await db.commit()
+    assert c.mode == "LIVE" and c.status == "ACTIVE"
+    out = LiveSender()
+    assert (await engine.send_due(db, st, out, NOW))["sent"] == 0 and out.sent == []
+
+
+async def test_live_campaign_sends_are_serialised_by_an_advisory_lock(db, clean, live_clean):
+    import asyncio
+    from sqlalchemy import text
+    from tests.integration._db import get_session_factory
+    st, _, _, row = await _queued_live(db)
+    async with get_session_factory()() as other:
+        await other.execute(text("SELECT pg_advisory_xact_lock(hashtext('mia-campaign-send'))"))   # another sender mid-send
+        task = asyncio.create_task(engine.send_due(db, st, LiveSender(), NOW))
+        await asyncio.sleep(1.0)
+        assert not task.done()                     # waits rather than counting the frequency/cap concurrently
+        await other.rollback()
+    assert (await asyncio.wait_for(task, 10))["sent"] == 1

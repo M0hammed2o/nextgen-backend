@@ -465,6 +465,8 @@ async def approve(db: AsyncSession, row: MiaEmailOutbox, actor: uuid.UUID, now: 
     from backend.app.core.errors import AppError
     if row.status != "DRAFT":
         raise AppError("NOT_A_DRAFT", "Only a draft can be approved", 409)
+    if body is not None and row.kind == "CAMPAIGN":
+        raise AppError("CAMPAIGN_COPY_LOCKED", "Campaign e-mails use the campaign's approved copy; change the campaign instead", 409)
     if body is not None:
         to = identity.dec(row.to_enc)
         row.body_enc = identity.enc(body)

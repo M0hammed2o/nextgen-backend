@@ -191,7 +191,7 @@ class PublicWebsiteSource:
         """(status, body text capped at MAX_BYTES, final url). Every hop is re-validated and pinned."""
         for _ in range(4):
             p = urlparse(url)
-            if p.scheme not in ("http", "https") or not p.hostname:
+            if p.scheme not in ("http", "https") or not p.hostname or p.port not in ALLOWED_PORTS:
                 raise ResearchError("URL_NOT_ALLOWED", "Only public http(s) websites can be researched")
             ip = await _resolve_public(p.hostname)
             netloc_ip = f"[{ip}]" if ":" in ip else ip
@@ -259,6 +259,7 @@ class PublicWebsiteSource:
 # a company is recorded only after its own website is fetched (robots.txt honoured) and names the business.
 OSM_ATTRIBUTION = "Business listing (c) OpenStreetMap contributors, ODbL 1.0"
 OVERPASS_TIMEOUT = 25
+ALLOWED_PORTS = {None, 80, 443}     # researched sites: standard web ports only
 FORBIDDEN_OVERPASS_HOSTS = {"overpass-api.de", "lz4.overpass-api.de", "z.overpass-api.de", "dev.overpass-api.de"}
 
 # Owner's initial target areas (bbox: south, west, north, east), searched before the province as a whole.
@@ -342,7 +343,8 @@ class OsmDiscoverySource(PublicWebsiteSource):
     simulated = False
 
     def __init__(self, *, extract_path: str | None = None, overpass_url: str | None = None, transport=None):
-        if overpass_url and (urlparse(overpass_url).hostname or "").lower() in FORBIDDEN_OVERPASS_HOSTS:
+        host = (urlparse(overpass_url).hostname or "").lower().rstrip(".") if overpass_url else ""
+        if overpass_url and any(host == h or host.endswith("." + h) for h in FORBIDDEN_OVERPASS_HOSTS):
             raise ResearchError("OVERPASS_NOT_PERMITTED",
                                 "The public FOSSGIS Overpass servers do not permit commercial use: use the local extract "
                                 "or an Overpass server you run or pay for")

@@ -25,7 +25,7 @@ import uuid
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from admin_api.app.sales import compliance, controls, identity, portfolio
@@ -347,7 +347,13 @@ async def revoke_live(db: AsyncSession, c: SalesCampaign, actor: uuid.UUID, now:
     """Back to SIMULATION. Real leads already added are then skipped (REAL_LEAD_IN_SIMULATION); queued live e-mails
     are cancelled at their final check."""
     c.mode, c.live_authorised_by_admin_user_id, c.live_authorised_at, c.live_copy_sha256 = "SIMULATION", None, None, None
-    audit(db, actor, "campaign.live_revoked", "sales_campaign", c.id, {})
+    # Cancel unsent live e-mails now, so a later re-authorisation can never release mail queued under this one.
+    threads = select(SalesCampaignLead.thread_id).where(SalesCampaignLead.campaign_id == c.id, SalesCampaignLead.thread_id.is_not(None))
+    res = await db.execute(update(MiaEmailOutbox).where(
+        MiaEmailOutbox.kind == "CAMPAIGN", MiaEmailOutbox.simulated.is_(False), MiaEmailOutbox.status.in_(("DRAFT", "APPROVED")),
+        MiaEmailOutbox.thread_id.in_(threads)).values(status="CANCELLED", last_error="live authorisation revoked")
+        .execution_options(synchronize_session=False))
+    audit(db, actor, "campaign.live_revoked", "sales_campaign", c.id, {"cancelled": res.rowcount})
     return c
 
 
@@ -356,9 +362,16 @@ async def final_check(db: AsyncSession, settings, row: MiaEmailOutbox, now: date
     action 'cancel' (will not clear by waiting) or 'hold' (try again later)."""
     if not live_enabled(settings):
         return "cancel", "live campaigns are switched off"
+    # Serialise live campaign sends: the frequency and daily-cap counts below stay true until this e-mail is marked SENT
+    # (send_due does not commit between this check and the send). Released at that commit.
+    await db.execute(text("SELECT pg_advisory_xact_lock(hashtext('mia-campaign-send'))"))
+    if row.guard_flags:
+        return "cancel", "live campaign e-mail carries safety flags; only the authorised copy is sent"
     cl = (await db.execute(select(SalesCampaignLead).where(SalesCampaignLead.thread_id == row.thread_id))).scalar_one_or_none() \
         if row.thread_id else None
-    c = await db.get(SalesCampaign, cl.campaign_id) if cl else None
+    # FOR SHARE: a revoke cannot commit between this check and the send.
+    c = (await db.execute(select(SalesCampaign).where(SalesCampaign.id == cl.campaign_id).with_for_update(read=True)
+                          .execution_options(populate_existing=True))).scalar_one_or_none() if cl else None
     if c is None or cl is None:
         return "cancel", "campaign e-mail without its campaign"
     if c.mode != "LIVE" or not c.live_authorised_at:

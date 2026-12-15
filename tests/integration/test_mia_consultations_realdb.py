@@ -120,7 +120,16 @@ async def test_reschedule_moves_the_booking_and_the_reminder(db, env):
     new_start = THU_10 + timedelta(days=1, hours=4)                              # Friday 14:00
     with pytest.raises(AppError):
         await consultations.reschedule(db, st, r, start=new_start, actor=rep.id, now=NOW, customer_confirmed=False)
-    new = await consultations.reschedule(db, st, r, start=new_start, actor=rep.id, now=NOW, customer_confirmed=True)
+    from admin_api.app.sales import calendar as cal
+    real = cal.get_calendar(cal.default_calendar_name())
+    with pytest.MonkeyPatch.context() as mp:                                      # no calendar connected: must check own
+        mp.setattr(consultations.cal, "get_calendar", lambda name: cal.NoCalendar())
+        with pytest.raises(AppError) as e:
+            await consultations.reschedule(db, st, r, start=new_start, actor=rep.id, now=NOW, customer_confirmed=True)
+        assert e.value.code == "CHECK_OWN_CALENDAR"
+    assert real.connected                                                         # the rest of the test uses the mock calendar
+    new = await consultations.reschedule(db, st, r, start=new_start, actor=rep.id, now=NOW, customer_confirmed=True,
+                                         own_calendar_checked=True)
     await db.commit()
     await db.refresh(old)
     assert old.status == "RESCHEDULED" and new.status == "CONFIRMED" and r.appointment_id == new.id

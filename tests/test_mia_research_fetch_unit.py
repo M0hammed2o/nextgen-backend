@@ -52,6 +52,7 @@ def server(monkeypatch):
             raise research.ResearchError("URL_NOT_ALLOWED", "Only public http(s) websites can be researched")
         return "127.0.0.1"
     monkeypatch.setattr(research, "_resolve_public", fake_resolve)
+    monkeypatch.setattr(research, "ALLOWED_PORTS", research.ALLOWED_PORTS | {srv.server_address[1]})   # the local test server only
     SEEN_HOSTS.clear()
     yield srv.server_address[1]
     srv.shutdown()
@@ -82,3 +83,19 @@ async def test_real_resolution_refuses_loopback_cgnat_and_metadata():
     for host in ("127.0.0.1", "100.64.0.1", "169.254.169.254", "::1", "10.1.2.3"):
         with pytest.raises(research.ResearchError):
             await research._resolve_public(host)
+
+
+async def test_non_standard_ports_are_refused():
+    for url in ("http://acme.example:8080/", "https://acme.example:5432/", "http://acme.example:22/"):
+        with pytest.raises(research.ResearchError) as e:
+            await research.PublicWebsiteSource().fetch(url)
+        assert e.value.code == "URL_NOT_ALLOWED"
+
+
+def test_fossgis_overpass_hosts_are_refused_in_any_spelling():
+    for url in ("https://overpass-api.de./api/interpreter", "https://OVERPASS-API.DE/api/interpreter",
+                "https://lz4.overpass-api.de/api/interpreter", "https://x.z.overpass-api.de/api/interpreter"):
+        with pytest.raises(research.ResearchError) as e:
+            research.OsmDiscoverySource(overpass_url=url)
+        assert e.value.code == "OVERPASS_NOT_PERMITTED"
+    research.OsmDiscoverySource(overpass_url="https://overpass.example.co.za/api/interpreter")   # an owner-run server is fine
