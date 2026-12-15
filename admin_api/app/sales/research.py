@@ -21,7 +21,6 @@ import hashlib
 import html
 import ipaddress
 import re
-import socket
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -54,7 +53,9 @@ SIGNALS: dict[str, tuple[str, ...]] = {
 }
 GENERIC_LOCALPARTS = {"info", "sales", "admin", "hello", "contact", "enquiries", "enquiry", "office", "reception",
                       "bookings", "orders", "accounts", "support", "marketing"}
-_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+# Bounded quantifiers: an unbounded `[...]+@` is quadratic on long letter runs (a 500 KB page took minutes and blocked
+# the event loop - found by test_body_is_capped_while_streaming). RFC 5321 limits: local 64, domain 255.
+_EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}")
 _PHONE = re.compile(r"(?:\+27|0)[\s-]?\d{2}[\s-]?\d{3}[\s-]?\d{4}")
 _TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 _META = re.compile(r"<meta[^>]+name=[\"']description[\"'][^>]+content=[\"']([^\"']*)", re.I)
@@ -158,16 +159,22 @@ class SimulatedSource:
         return extract(url, 200, raw)
 
 
-def _public_host(host: str) -> bool:
+async def _resolve_public(host: str) -> str:
+    """Resolve once (off the event loop) and return an address that is globally routable; refuse anything else
+    (private, loopback, link-local/metadata, CGNAT 100.64/10, reserved, multicast). The caller connects to THIS
+    address, so a second DNS answer cannot redirect the connection (DNS rebinding, review F2)."""
+    import asyncio
     try:
-        infos = socket.getaddrinfo(host, None)
+        infos = await asyncio.get_running_loop().getaddrinfo(host, None)
     except OSError:
-        return False
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
-            return False
-    return True
+        raise ResearchError("URL_NOT_ALLOWED", "The website's address could not be resolved")
+    addrs = [ipaddress.ip_address(i[4][0]) for i in infos]
+    if not addrs or not all(ip.is_global for ip in addrs):
+        raise ResearchError("URL_NOT_ALLOWED", "Only public http(s) websites can be researched")
+    return str(addrs[0])
+
+
+FETCH_DEADLINE = 20      # seconds for one page including robots.txt and redirects (review F3)
 
 
 class PublicWebsiteSource:
@@ -177,41 +184,62 @@ class PublicWebsiteSource:
     def candidates(self, sector: str, region: str, n: int, offset: int = 0) -> list[Candidate]:
         return []         # no automated discovery without an authorised integration (see module docstring)
 
-    async def _get(self, client, url: str):
+    async def _get(self, client, url: str) -> tuple[int, str, str]:
+        """(status, body text capped at MAX_BYTES, final url). Every hop is re-validated and pinned."""
         for _ in range(4):
             p = urlparse(url)
-            if p.scheme not in ("http", "https") or not p.hostname or not _public_host(p.hostname):
+            if p.scheme not in ("http", "https") or not p.hostname:
                 raise ResearchError("URL_NOT_ALLOWED", "Only public http(s) websites can be researched")
-            r = await client.get(url, follow_redirects=False)
-            if r.is_redirect and r.headers.get("location"):
-                url = urljoin(url, r.headers["location"])
-                continue
-            return r, url
+            ip = await _resolve_public(p.hostname)
+            netloc_ip = f"[{ip}]" if ":" in ip else ip
+            pinned = p._replace(netloc=f"{netloc_ip}:{p.port}" if p.port else netloc_ip).geturl()
+            host_header = p.hostname + (f":{p.port}" if p.port else "")
+            # Connect to the vetted address; Host header and TLS SNI/certificate check still use the real name.
+            async with client.stream("GET", pinned, headers={"Host": host_header}, follow_redirects=False,
+                                     extensions={"sni_hostname": p.hostname}) as r:
+                if r.is_redirect and r.headers.get("location"):
+                    url = urljoin(url, r.headers["location"])
+                    continue
+                chunks, size = [], 0
+                async for chunk in r.aiter_bytes():
+                    chunks.append(chunk)
+                    size += len(chunk)
+                    if size >= MAX_BYTES:          # stop reading: never hold more than the cap in memory
+                        break
+                body = b"".join(chunks)[:MAX_BYTES].decode(r.encoding or "utf-8", errors="replace")
+                return r.status_code, body, url
         raise ResearchError("TOO_MANY_REDIRECTS", "The website redirected too many times")
 
-    async def fetch(self, url: str) -> Page:
+    async def _fetch(self, url: str) -> Page:
         import httpx
+        async with httpx.AsyncClient(timeout=TIMEOUT, headers={"User-Agent": USER_AGENT}) as client:
+            p = urlparse(url)
+            if p.scheme not in ("http", "https") or not p.hostname:
+                raise ResearchError("URL_NOT_ALLOWED", "Only public http(s) websites can be researched")
+            rp = RobotFileParser()
+            try:
+                st, txt, _ = await self._get(client, f"{p.scheme}://{p.netloc}/robots.txt")
+                rp.parse(txt.splitlines() if st == 200 else [])
+            except ResearchError:
+                raise
+            except Exception:
+                rp.parse([])
+            if not rp.can_fetch(USER_AGENT, url):
+                return Page(url, None, requests=2, error="disallowed by robots.txt")
+            status, body, final = await self._get(client, url)
+            import asyncio
+            page = await asyncio.to_thread(extract, final, status, body)     # parsing never runs on the event loop
+            page.requests = 2
+            return page
+
+    async def fetch(self, url: str) -> Page:
+        import asyncio
         try:
-            async with httpx.AsyncClient(timeout=TIMEOUT, headers={"User-Agent": USER_AGENT}) as client:
-                p = urlparse(url)
-                robots_url = f"{p.scheme}://{p.netloc}/robots.txt"
-                rp = RobotFileParser()
-                try:
-                    rr, _ = await self._get(client, robots_url)
-                    rp.parse(rr.text.splitlines() if rr.status_code == 200 else [])
-                except ResearchError:
-                    raise
-                except Exception:
-                    rp.parse([])
-                if not rp.can_fetch(USER_AGENT, url):
-                    return Page(url, None, requests=2, error="disallowed by robots.txt")
-                r, final = await self._get(client, url)
-                body = r.content[:MAX_BYTES].decode(r.encoding or "utf-8", errors="replace")
-                page = extract(final, r.status_code, body)
-                page.requests = 2
-                return page
+            return await asyncio.wait_for(self._fetch(url), FETCH_DEADLINE)
         except ResearchError:
             raise
+        except asyncio.TimeoutError:
+            return Page(url, None, requests=2, error="timed out")
         except Exception as exc:
             return Page(url, None, requests=2, error=type(exc).__name__)
 
@@ -355,10 +383,12 @@ async def promote(db: AsyncSession, co: MiaResearchCompany, actor: uuid.UUID | N
     if co.status == "REJECTED":
         raise ResearchError("REJECTED", "This company was rejected", 409)
     product = portfolio.OFFERINGS[co.sector].kb_product
-    lead = await service.create_lead(db, {
-        "business_name": co.name, "city": co.city, "website": co.website, "industry": co.sector.lower(),
-        "source": "PUBLIC_RESEARCH", "products_of_interest": [product] if product in PRODUCT_KEYS else [],
-    }, actor)
+    data = {"business_name": co.name, "city": co.city, "website": co.website, "industry": co.sector.lower(),
+            "products_of_interest": [product] if product in PRODUCT_KEYS else []}
+    if co.is_synthetic:      # simulated research stays synthetic in the CRM (never counted or worked as a real lead)
+        lead = await service.create_synthetic_lead(db, data, actor)
+    else:
+        lead = await service.create_lead(db, {**data, "source": "PUBLIC_RESEARCH"}, actor)
     co.lead_id, co.status, co.outreach_eligibility = lead.id, "PROMOTED", "PROMOTED_CHECK_LEAD"
     audit(db, actor, "research.promoted", "mia_research_company", co.id, {"lead_id": str(lead.id)})
     return lead.id

@@ -43,8 +43,7 @@ logger = logging.getLogger("nextgen.marketing.mailer")
 
 MAX_ATTEMPTS = 8
 BATCH = 20
-RUN_BUDGET_SECONDS = 45          # soft: checked between messages, stops claiming new work
-HARD_DEADLINE_SECONDS = 55       # hard: the worker cancels the coroutine (asyncio.wait_for) and ARQ's cron timeout is 60
+RUN_BUDGET_SECONDS = 45          # soft: checked between messages, no new send starts after it
 # SMTP runs in a thread (asyncio.to_thread). Cancelling the coroutine does NOT stop that thread: it runs until it
 # finishes or a socket operation times out. SMTP_TIMEOUT bounds each blocking operation; an SMTP send is at most
 # SMTP_MAX_OPS of them (connect, STARTTLS, EHLO, AUTH, MAIL, RCPT, DATA). The lease must outlive the slowest possible
@@ -53,6 +52,11 @@ HARD_DEADLINE_SECONDS = 55       # hard: the worker cancels the coroutine (async
 SMTP_TIMEOUT = 15
 SMTP_MAX_OPS = 7
 LEASE = timedelta(seconds=SMTP_TIMEOUT * SMTP_MAX_OPS + 60)
+# Hard deadline (asyncio.wait_for in the worker; ARQ cron timeout = CRON_TIMEOUT_SECONDS). It must outlive the last
+# send that can START (at RUN_BUDGET_SECONDS) plus the slowest possible send, so a cancellation never lands between
+# a provider accepting an e-mail and the row being marked sent (security review F1, 2026-12-15).
+HARD_DEADLINE_SECONDS = RUN_BUDGET_SECONDS + SMTP_TIMEOUT * SMTP_MAX_OPS + 10     # 160
+CRON_TIMEOUT_SECONDS = HARD_DEADLINE_SECONDS + 10
 
 
 def smtp_configured(settings) -> bool:

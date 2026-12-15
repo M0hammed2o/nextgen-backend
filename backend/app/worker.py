@@ -762,7 +762,6 @@ async def run_mia_research(ctx) -> None:
         return
     from admin_api.app.sales import research
     from backend.app.db.session import async_session_factory
-    from backend.app.marketing.mailer import HARD_DEADLINE_SECONDS
 
     async def _run():
         async with async_session_factory() as db:
@@ -771,7 +770,7 @@ async def run_mia_research(ctx) -> None:
             return r.status, r.created, r.requests_used
 
     try:
-        logger.info("mia research: %s", await asyncio.wait_for(_run(), HARD_DEADLINE_SECONDS))
+        logger.info("mia research: %s", await asyncio.wait_for(_run(), 55))
     except asyncio.TimeoutError:
         logger.warning("mia research hit its hard deadline; the transaction was rolled back")
     except Exception:
@@ -803,8 +802,10 @@ class WorkerSettings:
 
     cron_jobs = [
         # Website contact form emails — every minute (no-op unless enabled + SMTP configured).
-        cron(send_due_marketing_enquiry_emails, second=15, run_at_startup=False, timeout=60),
-        cron(run_mia_email_cycle, minute=set(range(1, 60, 2)), second=40, run_at_startup=False, timeout=60),
+        # Timeouts outlive any send already started (mailer.HARD_DEADLINE_SECONDS); the lease stops overlapping runs
+        # sending the same row. The Mia cycle runs every 3 minutes so a cycle never overlaps the next.
+        cron(send_due_marketing_enquiry_emails, second=15, run_at_startup=False, timeout=170),
+        cron(run_mia_email_cycle, minute=set(range(1, 60, 3)), second=40, run_at_startup=False, timeout=170),
         cron(run_mia_research, hour=1, minute=15, second=0, run_at_startup=False, timeout=60),   # 03:15 SAST
         # Deliver pending outbox messages — every 5 seconds.
         cron(

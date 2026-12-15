@@ -159,7 +159,8 @@ async def auto_send_decision(db: AsyncSession, settings, *, category: str, confi
     if suppressed:
         why.append("on the do-not-contact list")
     if not why:
-        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        from zoneinfo import ZoneInfo
+        start = now.astimezone(ZoneInfo("Africa/Johannesburg")).replace(hour=0, minute=0, second=0, microsecond=0)   # SAST day
         used = (await db.execute(select(func.count(MiaEmailOutbox.id)).where(
             MiaEmailOutbox.kind == "REPLY", MiaEmailOutbox.requires_approval.is_(False), MiaEmailOutbox.created_at >= start))).scalar_one()
         if used >= c.auto_send_daily_cap:

@@ -17,8 +17,16 @@ def test_lease_outlives_the_slowest_abandoned_smtp_thread_and_is_shorter_than_be
     assert engine.LEASE == mailer.LEASE                       # one definition for both senders
 
 
-def test_hard_deadline_fits_inside_the_cron_timeout_and_the_two_minute_cycle():
-    assert mailer.RUN_BUDGET_SECONDS < mailer.HARD_DEADLINE_SECONDS < 60
+def test_hard_deadline_never_interrupts_a_send_that_has_started():
+    # the last send can start at RUN_BUDGET_SECONDS and take SMTP_TIMEOUT * SMTP_MAX_OPS at worst (review F1)
+    assert mailer.RUN_BUDGET_SECONDS + mailer.SMTP_TIMEOUT * mailer.SMTP_MAX_OPS < mailer.HARD_DEADLINE_SECONDS
+    assert mailer.HARD_DEADLINE_SECONDS < mailer.CRON_TIMEOUT_SECONDS
+    from backend.app.worker import WorkerSettings
+    jobs = {c.name: c for c in WorkerSettings.cron_jobs}
+    for name in ("cron:send_due_marketing_enquiry_emails", "cron:run_mia_email_cycle"):
+        assert jobs[name].timeout_s >= mailer.CRON_TIMEOUT_SECONDS
+    mins = sorted(jobs["cron:run_mia_email_cycle"].minute)
+    assert min(b - a for a, b in zip(mins, mins[1:])) * 60 > mailer.CRON_TIMEOUT_SECONDS    # cycles never overlap
 
 
 def _worker_settings(**kw):

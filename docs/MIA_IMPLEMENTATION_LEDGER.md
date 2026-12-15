@@ -23,10 +23,12 @@ This is the single running record for the Mia programme. Update it at the end of
 | 3 | Existing Mia branch integration | **Ported (backend), not deployed** | backend `feat/mia-port` `8ddbd98` (stacked on `feat/mia-contact`) | see 2026-12-15 below |
 | 3a | Hardening (BUG-0294, shared suppression, RLS, BUG-0293 remediation, send reliability) | **Done locally, not deployed** | backend `feat/mia-hardening` `07dd400`, `81a567c`, `305d8d9` | see 2026-12-15 below |
 | 4–6 | Email management (IMAP, threading, classification, grounded drafts, consultations, notifications, follow-ups, bounces, unsubscribe, daily summary) | **Built, simulation only, not deployed** | `feat/mia-hardening` `c284185` | unit 33 + real-DB 12 |
-| 7 | Lead research (8 sectors, public sources) | Not started | – | – |
-| 8 | Campaign automation | Existing Mia campaigns are simulation-only (calls); email campaigns not started | – | – |
-| 9 | Dashboard | Backend API done (Mia + `/mail/*`); UI not ported (admin `feat/sales-assistant-ui` `0ba8155` is mixed with RC UI) | – | – |
-| 10 | Voice | Not started (Mia's voice/telephony modules are mocks) | – | – |
+| 3b | Autonomy controls, Reply-To `mia@`, pause/resume | **Built, not deployed** | `9107f32` | real-DB (auto-send, pause, simulated-row guard) |
+| 7 | Lead research (8 sectors, KZN first) | **Built, simulated source; live fetcher off** | `ef8cc81` | real-DB 6 research tests |
+| 8 | E-mail campaigns | **Built, SIMULATION-only by DB constraint** | `9107f32` | real-DB 8 |
+| 8a | AI provider layer (budget, rate, usage, fallbacks) | **Built; provider `none` by default** | `ef8cc81` | real-DB 4 AI tests |
+| 9 | Dashboard | Backend API `/admin/sales-assistant/mia/*` done (`ef8cc81`); admin UI: see 2026-12-15 second pass | – | HTTP test 1 |
+| 10 | Voice | **Evaluation only** (`docs/MIA_VOICE_EVALUATION.md`); voice/telephony modules remain mocks; nothing purchased | `ef8cc81` | – |
 | 11 | Integration and controlled release | Not started | – | – |
 
 ## Phase 2: contact form
@@ -134,15 +136,45 @@ Then extend it with a real email channel next to its simulated call channel, kee
 - Migrations `0058` → `0058f`: down and up clean.
 - Not tested: real IMAP or SMTP (no credentials); a real Supabase project; production.
 
+## 2026-12-15 (second pass): research, campaigns, autonomy, AI, dashboard API, reliability
+
+| Commit | What |
+|---|---|
+| `151a6e4` | **BUG-0293 hardening is no longer a migration.** `0058e_platform_rls` removed from the chain (`0058f` now follows `0058d`), so it can never apply on deploy or ride with the contact-form release. Replaced by `shared/platform_rls.py` + `scripts/platform_rls_hardening.py` (`audit` read-only and catalogue-only / `apply --confirm` in one transaction / `rollback --confirm`). Pre-flight P1 (applying role owns or bypasses RLS on every table) and P2 (no other reader role would silently lose rows; explicit `--allow-role`). The audit also reports SECURITY DEFINER functions, views without `security_invoker`, realtime-published tables, storage RLS and policies. New finding: function EXECUTE is granted to PUBLIC by default, so revoking `anon` alone left RPC callable; apply now revokes EXECUTE from PUBLIC on non-trigger, non-extension functions. Real-DB 5/5. |
+| `aecd4ea` | **Workload isolation.** Hard deadline (`asyncio.wait_for`, 55 s) inside the contact-mail and Mia jobs plus ARQ `timeout=60`; SMTP and IMAP socket timeouts 15 s; IMAP fetch stops taking messages after 20 s; `LEASE` derived from the slowest possible abandoned SMTP thread (7 operations x 15 s + 60 s = 165 s, was 10 min), shared by both senders. Unit 7. |
+| `9107f32` | Reply-To `mia@` (`MARKETING_ACK_REPLY_TO`); `mia_controls` (pause, autonomy, budgets); e-mail campaigns; `0058g_mia_growth`. |
+| `ef8cc81` | Lead research, AI provider layer, `/admin/sales-assistant/mia/*` routes, research cron, voice evaluation. |
+
+### Autonomy (owner decision 2026-12-15: off until the pilot is approved)
+
+A customer reply is sent without a person only if ALL hold: Mia not paused and no emergency stop; the category is in the env ceiling `MIA_AUTO_SEND_CATEGORIES` (blank in production = nothing); the owner switched auto-send on in the dashboard and ticked the category; the category is routine (`SALES_ENQUIRY`, `CONSULTATION_REQUEST` only); confidence >= the owner threshold (default 85; a model opinion is capped at 80); no prompt-injection signal; the drafted reply passes the outbound guard; the sender is not suppressed; today's cap (default 20) is not used up. Pricing/quotations, legal and contractual wording (contract, agreement, NDA, SLA, purchase order, liability), complaints, support/technical, partnerships, reschedules and unclassified mail always go to a person. Every held draft records why (`sales.mail.held_for_review`).
+
+### Is the email intelligence rules, generative or hybrid?
+
+**Hybrid with a hard boundary** (verified in code). Rules decide categories, escalation, eligibility and every word a customer receives (templates + knowledge base + published website wording). A model, if configured (`MIA_LLM_PROVIDER`), returns only a category from a fixed list as a second opinion; it can add an escalation, never remove one, and never writes customer text. Default provider is `none`: no model is called in this release.
+
+### Lead research
+
+Sectors: construction, AI cameras/security, property management, inventory, restaurant/retail POS, fleet governance, gyms/private establishments, custom software/AI. Regions: the nine provinces, KZN by default. Each company row cites its source (URL, fetch time, HTTP status, content hash, whether the name appeared on it); each observed signal points to its source; confidence is a stated formula; recommendations come from `portfolio.py`. De-duplication by domain and by normalised name + city. Monthly and per-run request budgets. Daily job 03:15 SAST, off until switched on. Every company is `NO_CONSENT`; promotion creates a lead without consent, so it cannot be e-mailed or called until a person records a lawful basis.
+
+**Not built:** automated discovery. Finding businesses without a URL needs a places/company-registry API, a paid service. The live fetcher (`MIA_RESEARCH_LIVE`) reads only URLs the owner submits: robots.txt honoured, public http(s) only, private and metadata addresses refused, 10 s, 500 KB, 3 redirects.
+
+### What Mia may say in outreach (`admin_api/app/sales/portfolio.py`)
+
+Only the live website (`main`) and the verified knowledge base. The live site names three clients (Midlands Builders Supply, Muscle Factory Gym, MNJ Systems) and publishes no prices. The approved redesign (`12eaee3`, unmerged) names more clients and states that Proplyst and GenBridge Fleet Governance are owned by GENBRIDGE (Pty) Ltd; Mia does not cite it until it is live. Campaign-ready sectors: restaurant/retail POS, inventory, gyms, custom software, construction. Held: AI cameras (published as In Development), property management and fleet (not on the live site; ownership and terms need the owner's confirmation).
+
+### E-mail campaigns
+
+On the existing `sales_campaigns`/`sales_campaign_leads` tables (`channel = EMAIL`). Audience filters, eligibility per lead (verified EMAIL consent, shared do-not-contact list, lead status), preview of every e-mail in the sequence, business hours only (Mon to Fri 08:00 to 17:00 SAST, excluding public holidays), campaign and global daily caps, up to 2 follow-ups, reply/unsubscribe/bounce suspend the lead immediately, report (sent, replies, unsubscribes, bounces, reply rate), pause/resume/cancel, and the emergency stop pauses them. `mode = 'SIMULATION'` is a database constraint; simulation reaches only synthetic leads on `synthetic.example.test`; a simulated row is never handed to a live sender.
+
 ### Reconciliation with the release candidate
 
-The RC (`integration/release-hardening`) branches from `0058` with `0059`–`0087`. These branches add `0058a`–`0058f` on the same parent. When the RC merges, add one Alembic merge revision joining both heads. The RC's own `0088`/`0089` are the originals of `0058b`/`0058c`; those must **not** be applied twice. Drop them from the RC (the schema is identical) or make them no-ops when the tables exist. After the merge, re-run `0058e`'s check (`tests/integration/test_platform_rls_realdb.py`), because RC tables created after `0058e` will not have RLS unless their migrations add it.
+The RC (`integration/release-hardening`) branches from `0058` with `0059`–`0087`. These branches add `0058a`–`0058f` on the same parent. When the RC merges, add one Alembic merge revision joining both heads. The RC's own `0088`/`0089` are the originals of `0058b`/`0058c`; those must **not** be applied twice. Drop them from the RC (the schema is identical) or make them no-ops when the tables exist. The chain on this branch is now `0058a`, `0058b`, `0058c`, `0058d`, `0058f`, `0058g` (`0058e` was removed). Platform-wide hardening is applied separately with `scripts/platform_rls_hardening.py` after the RC merge, so RC tables are covered too.
 
-### Owner decisions open (email)
+### Owner decisions
 
-- Acknowledgement `Reply-To` is `info@`, so customer replies to the acknowledgement go to the founder, not to Mia. Change it to `mia@` only if Mia should handle those replies.
-- `MIA_AUTO_SEND_CATEGORIES`: keep empty (a person approves everything) until you have reviewed real drafts.
-- `MIA_CONSULTATION_REP_ID`: whose calendar Mia may offer times from (none = Mia never proposes times).
+- Decided 2026-12-15: Reply-To `mia@` (done); founder notifications stay on `info@`; automatic replies stay off until the pilot is approved (`MIA_AUTO_SEND_CATEGORIES` blank in Render; dashboard auto-send off).
+- Open: `MIA_CONSULTATION_REP_ID`; whether property management and fleet may be promoted (ownership/terms); merging the website redesign (unlocks the larger client list); any paid discovery source; the voice approvals listed in `docs/MIA_VOICE_EVALUATION.md`; a correction to `costs.py`'s Twilio mobile rate (the evaluation found it about 7.5 times too low).
 
 ## Migration chain note
 
@@ -166,6 +198,12 @@ Production is at `0058`; these branches add `0058a` (contact) and `0058b`/`0058c
 | `MIA_AUTO_SEND_CATEGORIES` | blank | Categories Mia may send without approval (blank = none) |
 | `MIA_FOLLOW_UP_DAYS` / `MIA_DAILY_SUMMARY_HOUR` | 3 / 7 | Follow-up delay (business days); summary hour (SAST) |
 | `MIA_CONSULTATION_REP_ID` | blank | Admin user whose calendar hours Mia may offer |
+| `MARKETING_ACK_REPLY_TO` | `mia@nextgenintelligence.co.za` | Reply-To on the contact acknowledgement |
+| `MIA_RESEARCH_LIVE` | false | Live fetcher for owner-submitted URLs (else simulated source) |
+| `MIA_LLM_PROVIDER` / `_MODEL` | `none` / `gpt-4o-mini` | `none`, `openai` (existing key), `local` |
+| `MIA_LLM_LOCAL_URL` / `_LOCAL_MODEL` / `_TIMEOUT_SECONDS` | blank / `llama3.1:8b` / 12 | Optional OpenAI-compatible endpoint (Mac Mini); never required |
+
+Dashboard-owned settings (table `mia_controls`, not env): pause, auto-send switch/categories/threshold/cap, research on/off/sectors/regions/budgets, AI monthly budget (default 0 = no model call) and rate, global campaign daily cap.
 
 ## Operating cost estimate (contact form)
 
@@ -175,8 +213,18 @@ No new services. Each enquiry costs one DB insert, two SMTP sends and no AI call
 
 No new services and no AI calls (rule classifier, template drafts). With `MIA_EMAIL_ENABLED`, the worker does one IMAP poll and a few indexed queries every 2 minutes. Migadu IMAP/SMTP is included in the existing mailbox plan (**Likely**: confirm the plan's limits in Migadu). **Derived:** negligible on the Starter instance. A model classifier, if approved later, would be the first per-email cost.
 
+## Operating cost estimate (research, campaigns, AI)
+
+- Research: public-website fetches only; R0 per request. **Derived** at the default 500 requests/month: negligible bandwidth.
+- Campaigns: through the existing Migadu mailbox; R0 per message (**Likely**; confirm Migadu's sending limits before any live campaign).
+- AI (if enabled with `openai`): about 200 input + 10 output tokens per classification. At R2.70/R10.80 per million tokens (**Assumption**: USD 0.15/0.60, R18/USD, as in `backend/app/llm/provider.py`), that is about R0.0006 per e-mail; 1,000 e-mails a month is about R0.60. The tracker rounds each call up to 1 cent, so its figure overstates (about R10 for 1,000 calls). Default budget is R0: no calls.
+- Voice: see `docs/MIA_VOICE_EVALUATION.md` (about R3.59 per 5-minute mobile call on the recommended stack; nothing purchased).
+
 ## Known limitations
 
-- Inbound handling exists in simulation only (`c284185`). Replies to the contact-form acknowledgement still go to `info@` (Reply-To), an owner decision.
-- Mia's replies carry `List-Unsubscribe` (mailto) and an unsubscribe line. Email marketing campaigns are still not built.
+- Inbound handling, campaigns and research run in simulation only; nothing has been tested against real IMAP/SMTP, a real website fetch in production, or a real model.
+- Live campaigns need a reviewed migration that widens `ck_sales_campaigns_simulation_only` plus the owner's authorisation.
+- No automated business discovery (needs a paid, approved data source).
+- Duplicate-delivery risk remains (at-least-once): a crash between the provider accepting a message and the commit re-sends it once after `LEASE` (165 s), with the same Message-ID. A job cancelled at its hard deadline cannot stop an SMTP thread already running; the lease outlives it.
+- The worker has no queue priorities (ARQ). Mia's jobs hold at most 3 of the default 10 job slots (contact mail, e-mail cycle, research), each for at most 60 s, with blocking I/O in threads, so the event loop serving WhatsApp/POS jobs is never blocked.
 - The founder notification goes to `info@`. The owner's personal address was not supplied.

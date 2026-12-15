@@ -15,6 +15,7 @@ ALLOWED = {
     "shared/models/mia_email.py",  # platform-plane Mia thread links back to the enquiry it continues (FK only)
     "shared/models/__init__.py",
     "shared/models/marketing_enquiry.py",
+    "shared/platform_rls.py",  # names the tables only, to keep their own RLS on rollback; reads no data
 }
 
 

@@ -17,9 +17,11 @@ Pre-flight (all must pass, else nothing changes - the apply runs in one transact
 Reported (not blocking): SECURITY DEFINER functions, views without security_invoker, tables in the
 realtime publication, storage.objects RLS state and policy count.
 
-Apply: RLS on every non-extension table; REVOKE ALL on tables/views/matviews/sequences from anon/authenticated, and EXECUTE
-on non-extension, non-trigger functions from PUBLIC and the API roles (the owner keeps it); revoke their default privileges.
-Rollback: disable RLS on the tables this enabled it on. Grants are NOT restored - re-exposing data
+Apply: RLS on every non-extension table; REVOKE ALL on tables/views/matviews/sequences, and EXECUTE on functions,
+from anon/authenticated; revoke their default privileges.
+Function EXECUTE via PUBLIC is revoked only with the explicit opt-in (REVOKE_PUBLIC_EXECUTE_SQL after P3); that
+step is NOT reversed by rollback.
+Rollback: disable RLS on exactly the tables in the apply manifest. Grants are NOT restored - re-exposing data
 is not a rollback step; if a real dependency appears, grant that single object deliberately.
 """
 from __future__ import annotations
@@ -54,6 +56,12 @@ AUDIT_QUERIES: dict[str, str] = {
                         JOIN pg_namespace n ON n.oid=c.relnamespace CROSS JOIN pg_roles r
                         WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m') AND r.rolname IN ('anon','authenticated')
                           AND has_table_privilege(r.oid, c.oid, 'SELECT')""",
+    "public_executable_functions": f"""SELECT coalesce(string_agg(p.proname, ', '), '') FROM pg_proc p
+                        JOIN pg_namespace n ON n.oid=p.pronamespace,
+                        aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+                        WHERE n.nspname='public' AND a.grantee = 0 AND a.privilege_type='EXECUTE'
+                          AND p.prorettype <> 'trigger'::regtype
+                          AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')""",
     "api_executable_functions": f"""SELECT coalesce(string_agg(DISTINCT p.proname, ', '), '') FROM pg_proc p
                         JOIN pg_namespace n ON n.oid=p.pronamespace CROSS JOIN pg_roles r
                         WHERE n.nspname='public' AND r.rolname IN ('anon','authenticated')
@@ -108,6 +116,12 @@ END $$;
 """
 
 
+# Tables without RLS before apply: the manifest. Rollback disables RLS on exactly these (review F5), never on a
+# table that had RLS for another reason.
+MANIFEST_SQL = f"""SELECT coalesce(json_agg(c.relname ORDER BY c.relname), '[]'::json) FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relkind IN ('r','p') AND NOT c.relrowsecurity AND {_NOT_EXT}"""
+
 APPLY_SQL = f"""
 DO $$
 DECLARE t record; r text;
@@ -126,17 +140,12 @@ BEGIN
   FOR t IN SELECT p.oid FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
             WHERE n.nspname = 'public' AND p.prokind IN ('f','p') AND p.prorettype <> 'trigger'::regtype
               AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e') LOOP
-    -- EXECUTE is granted to PUBLIC by default, so revoking anon/authenticated alone is not enough.
-    -- The owner keeps EXECUTE; trigger functions are skipped (not callable over the API).
-    EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', t.oid::regprocedure);
     FOREACH r IN ARRAY ARRAY['anon','authenticated'] LOOP
       IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
         EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM %I', t.oid::regprocedure, r);
       END IF;
     END LOOP;
   END LOOP;
-  -- PUBLIC's EXECUTE default is global (per creating role), so it can only be revoked without IN SCHEMA.
-  ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
   FOREACH r IN ARRAY ARRAY['anon','authenticated'] LOOP
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
       EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM %I', r);
@@ -147,16 +156,62 @@ BEGIN
 END $$;
 """
 
+# OPT-IN (--revoke-public-execute), review F4. Function EXECUTE is granted to PUBLIC by default, so the API roles can
+# still call public functions through PUBLIC after the revoke above (RPC). Revoking from PUBLIC closes that, but it
+# also blocks every other non-owner caller and is NOT undone by rollback. P3 refuses when a caller is visible in the
+# catalogue: an explicit EXECUTE grant to another role (e.g. an auth hook granted to supabase_auth_admin) or an RLS
+# policy anywhere that calls a public function.
+def p3_sql() -> str:
+    return f"""
+DO $$
+DECLARE bad text;
+BEGIN
+  SELECT string_agg(DISTINCT p.proname || ' -> ' || a.grantee::regrole::text, ', ') INTO bad
+    FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+   WHERE n.nspname = 'public' AND a.privilege_type = 'EXECUTE' AND a.grantee <> 0 AND a.grantee <> p.proowner
+     AND a.grantee::regrole::text NOT IN ('anon', 'authenticated')
+     AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e');
+  IF bad IS NOT NULL THEN
+    RAISE EXCEPTION 'P3 refused: public functions are granted to other roles: %', bad;
+  END IF;
+  SELECT string_agg(DISTINCT pol.schemaname || '.' || pol.tablename || ':' || pol.policyname, ', ') INTO bad
+    FROM pg_policies pol JOIN pg_proc p ON true JOIN pg_namespace n ON n.oid = p.pronamespace AND n.nspname = 'public'
+   WHERE p.prorettype <> 'trigger'::regtype
+     AND (coalesce(pol.qual, '') ~* ('\m' || p.proname || '\s*\(') OR coalesce(pol.with_check, '') ~* ('\m' || p.proname || '\s*\('));
+  IF bad IS NOT NULL THEN
+    RAISE EXCEPTION 'P3 refused: RLS policies call public functions: %', bad;
+  END IF;
+END $$;
+"""
 
-def rollback_sql() -> str:
-    keep = ", ".join(f"'{t}'" for t in sorted(OWN_HARDENING))
+
+REVOKE_PUBLIC_EXECUTE_SQL = """
+DO $$
+DECLARE t record;
+BEGIN
+  FOR t IN SELECT p.oid FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = 'public' AND p.prokind IN ('f','p') AND p.prorettype <> 'trigger'::regtype
+              AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e') LOOP
+    EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', t.oid::regprocedure);
+  END LOOP;
+  ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;   -- global per creating role (cannot be IN SCHEMA)
+END $$;
+"""
+
+
+def rollback_sql(tables: list[str]) -> str:
+    """Disable RLS on exactly the tables listed in the apply manifest, except the contact/Mia tables."""
+    import json
+    keep = set(OWN_HARDENING)
+    names = [t for t in tables if t not in keep and isinstance(t, str)]
+    arr = json.dumps(names).replace("'", "''")
     return f"""
 DO $$
 DECLARE t text;
 BEGIN
   FOR t IN SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = 'public' AND c.relkind IN ('r','p') AND c.relrowsecurity
-              AND c.relname NOT IN ({keep}) LOOP
+              AND c.relname IN (SELECT json_array_elements_text('{arr}'::json)) LOOP
     EXECUTE format('ALTER TABLE public.%I DISABLE ROW LEVEL SECURITY', t);
   END LOOP;
 END $$;

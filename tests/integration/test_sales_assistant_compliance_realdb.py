@@ -415,7 +415,9 @@ async def test_only_the_seeding_path_creates_synthetic_leads_and_they_can_be_sim
     await db.commit()
     assert len({l.business_name for l in more}) == 2
     recs = (await db.execute(select(SalesConsentRecord).where(SalesConsentRecord.evidence_type == "OTHER"))).scalars().all()
-    assert len(recs) == 3 and all(r_.recorded_by_admin_user_id is None and r_.verified_by_admin_user_id is None for r_ in recs)
+    # 3 seeded leads x (VOICE_CALL + EMAIL): since 0058g synthetic leads also carry a synthetic e-mail consent
+    assert sorted(r_.channel for r_ in recs) == ["EMAIL"] * 3 + ["VOICE_CALL"] * 3
+    assert all(r_.recorded_by_admin_user_id is None and r_.verified_by_admin_user_id is None for r_ in recs)
 
 
 # ── Callbacks count toward the cap and gap; the window holds the whole call ──

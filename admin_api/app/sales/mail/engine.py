@@ -344,8 +344,13 @@ def build_message(settings, row: MiaEmailOutbox) -> EmailMessage:
     return msg
 
 
-async def send_due(db: AsyncSession, settings, sender: Sender, now: datetime, clock=time.monotonic) -> dict:
-    started = clock()
+async def send_due(db: AsyncSession, settings, sender: Sender, now: datetime, clock=time.monotonic,
+                   started: float | None = None) -> dict:
+    """No send STARTS later than RUN_BUDGET_SECONDS after `started` (the cycle's start when called from run_cycle), so the
+    worker's hard deadline (mailer.HARD_DEADLINE_SECONDS) always outlives a send in progress."""
+    started = clock() if started is None else started
+    if clock() - started > RUN_BUDGET_SECONDS:
+        return {"sent": 0, "failed": 0, "blocked": 0, "held": 0, "skipped": "send budget for this cycle used"}
     rows = (await db.execute(
         select(MiaEmailOutbox).where(MiaEmailOutbox.status == "APPROVED", MiaEmailOutbox.next_attempt_at <= now)
         .order_by(MiaEmailOutbox.next_attempt_at).limit(SEND_BATCH).with_for_update(skip_locked=True))).scalars().all()
@@ -354,10 +359,10 @@ async def send_due(db: AsyncSession, settings, sender: Sender, now: datetime, cl
     await db.commit()
     out = {"sent": 0, "failed": 0, "blocked": 0, "held": 0}
     from admin_api.app.sales import controls
-    stop = await controls.halted(db)
     for r in rows:
         if clock() - started > RUN_BUDGET_SECONDS:
             break
+        stop = await controls.halted(db) if r.kind in CUSTOMER_KINDS else None   # re-read per e-mail: a pause takes effect mid-batch
         if r.simulated and not sender.simulated:
             # Queued in simulation (test conversations, synthetic campaign leads): never delivered for real.
             r.status, r.last_error = "CANCELLED", "simulated message is never sent through a live mailbox"
@@ -490,11 +495,17 @@ async def run_cycle(db: AsyncSession, settings, mailbox: Mailbox, sender: Sender
     if model is None:
         from admin_api.app.sales import ai
         model = ai.classifier(db, settings)       # None unless MIA_LLM_PROVIDER is configured: rules only
+    # Sending is the only step a cancellation must never interrupt. Both send passes share ONE budget counted from the
+    # start of the cycle, so no send starts after RUN_BUDGET_SECONDS and the worker's hard deadline (budget + one
+    # slowest send) always outlives it (security review F1). Everything else is transactional and safe to cancel.
+    started = time.monotonic()
+    first = await send_due(db, settings, sender, now, started=started)
     received = await ingest(db, settings, mailbox, now, model=model)
     summary = await maybe_daily_summary(db, settings, now, mailbox.simulated)
     from admin_api.app.sales import campaign_mail
     campaigns = await campaign_mail.run(db, settings, now)
     await db.commit()
-    sent = await send_due(db, settings, sender, now)
+    second = await send_due(db, settings, sender, now, started=started)
+    sent = {k: first.get(k, 0) + second.get(k, 0) for k in ("sent", "failed", "blocked", "held")}
     return {"received": received, "daily_summary_queued": summary, "campaigns": campaigns, "send": sent,
             "live": not (mailbox.simulated and sender.simulated)}

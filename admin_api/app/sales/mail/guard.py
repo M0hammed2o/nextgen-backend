@@ -30,7 +30,8 @@ _INJECTION = [
 ]
 
 _URL = re.compile(r"https?://([^/\s>\"')]+)", re.I)
-_EMAIL = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.I)
+# Bounded (RFC 5321 lengths): the unbounded form is quadratic on long letter runs.
+_EMAIL = re.compile(r"(?<![A-Z0-9._%+-])[A-Z0-9._%+-]{1,64}@[A-Z0-9-]{1,63}(?:\.[A-Z0-9-]{1,63}){0,8}\.[A-Z]{2,24}", re.I)
 _SECRETISH = re.compile(r"\b(sk-[A-Za-z0-9]{16,}|re_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}|[A-Fa-f0-9]{40,})\b")
 _PRICE = re.compile(r"\b(R\s?\d[\d\s,.]*|\d[\d\s,.]*\s?(rand|ZAR)\b|ZAR\s?\d)", re.I)
 OUR_DOMAINS = ("nextgenintelligence.co.za",)

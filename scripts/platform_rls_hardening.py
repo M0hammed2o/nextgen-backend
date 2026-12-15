@@ -1,8 +1,11 @@
 """Owner-run BUG-0293 hardening. See shared/platform_rls.py for what it does and why it is not a migration.
 
     python scripts/platform_rls_hardening.py audit                     # read-only, catalogue only, default
-    python scripts/platform_rls_hardening.py apply --confirm           # pre-flight + apply in ONE transaction
-    python scripts/platform_rls_hardening.py rollback --confirm        # disable the RLS it enabled
+    python scripts/platform_rls_hardening.py apply --confirm --manifest out.json     # pre-flight + apply, ONE transaction
+    python scripts/platform_rls_hardening.py rollback --confirm --manifest out.json  # disable RLS only where apply enabled it
+
+Optional, NOT reversible by rollback: `--revoke-public-execute` also revokes function EXECUTE from PUBLIC (closes RPC
+access the API roles inherit through PUBLIC) after pre-flight P3 finds no other caller in the catalogue.
 
 DATABASE_URL comes from the environment (never from the command line). Use the application's own role:
 P1 requires it to own the tables. `--allow-role NAME` (repeatable) accepts a non-API role that reads public
@@ -42,10 +45,17 @@ async def main() -> int:
     ap.add_argument("action", choices=["audit", "apply", "rollback"], nargs="?", default="audit")
     ap.add_argument("--confirm", action="store_true")
     ap.add_argument("--allow-role", action="append", default=[])
+    ap.add_argument("--manifest", help="apply: where to write the list of tables it enables RLS on; rollback: that file")
+    ap.add_argument("--revoke-public-execute", action="store_true")
     a = ap.parse_args()
     if a.action != "audit" and not a.confirm:
         print("refusing: pass --confirm for", a.action)
         return 2
+    if a.action != "audit" and not a.manifest:
+        print("refusing: pass --manifest FILE (apply writes it, rollback reads it)")
+        return 2
+    import json
+    tables = json.load(open(a.manifest, encoding="utf-8")) if a.action == "rollback" else None
     eng = create_async_engine(_url())
     try:
         async with eng.begin() as conn:     # one transaction: any failure changes nothing
@@ -56,13 +66,21 @@ async def main() -> int:
                 print(f"{k:36} {v}")
             if a.action == "apply":
                 await conn.execute(text(pr.preflight_sql(tuple(a.allow_role))))
+                if a.revoke_public_execute:
+                    await conn.execute(text(pr.p3_sql()))
+                enabled = (await conn.execute(text(pr.MANIFEST_SQL))).scalar_one()
                 await conn.execute(text(pr.APPLY_SQL))
+                if a.revoke_public_execute:
+                    await conn.execute(text(pr.REVOKE_PUBLIC_EXECUTE_SQL))
+                with open(a.manifest, "w", encoding="utf-8") as f:     # written before commit; a failed commit leaves a superset
+                    json.dump(enabled, f, indent=1)
+                print(f"manifest: {len(enabled)} tables -> {a.manifest}")
             elif a.action == "rollback":
-                await conn.execute(text(pr.rollback_sql()))
+                await conn.execute(text(pr.rollback_sql(tables)))
             if a.action != "audit":
                 after = await audit(conn)
                 print("--- after", a.action)
-                for k in ("tables_without_rls", "api_readable_relations", "api_executable_functions"):
+                for k in ("tables_without_rls", "api_readable_relations", "api_executable_functions", "public_executable_functions"):
                     print(f"{k:36} {after[k]}")
     finally:
         await eng.dispose()

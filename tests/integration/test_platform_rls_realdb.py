@@ -13,9 +13,15 @@ async def _roles(db):
     return (await db.execute(text("select rolname from pg_roles where rolname in ('anon','authenticated')"))).scalars().all()
 
 
-async def _apply(db):
+async def _apply(db, revoke_public=True):
     await db.execute(text(pr.preflight_sql()))
+    if revoke_public:
+        await db.execute(text(pr.p3_sql()))
+    manifest = (await db.execute(text(pr.MANIFEST_SQL))).scalar_one()
     await db.execute(text(pr.APPLY_SQL))
+    if revoke_public:
+        await db.execute(text(pr.REVOKE_PUBLIC_EXECUTE_SQL))
+    return manifest
 
 
 async def test_audit_is_catalogue_only_and_runs_read_only(db):
@@ -73,10 +79,49 @@ async def test_preflight_refuses_an_unknown_reader_role_unless_allow_listed(db):
         await db.rollback()
 
 
+async def test_default_apply_leaves_public_execute_and_reports_it(db):
+    try:
+        await db.execute(text("create function public.zz_rpc() returns int language sql as 'select 1'"))
+        await _apply(db, revoke_public=False)
+        # the API roles' own grants are gone, but PUBLIC still executes: reported so the owner can decide (review F4)
+        assert "zz_rpc" in (await db.execute(text(pr.AUDIT_QUERIES["public_executable_functions"]))).scalar_one()
+    finally:
+        await db.rollback()
+
+
+async def test_p3_refuses_when_another_role_is_granted_a_public_function(db):
+    me = (await db.execute(text("select rolsuper, rolcreaterole from pg_roles where rolname = current_user"))).one()
+    if not (me.rolsuper or me.rolcreaterole):
+        pytest.skip("needs CREATEROLE")
+    try:
+        await db.execute(text("create role zz_auth_hook nologin"))
+        await db.execute(text("create function public.zz_hook() returns int language sql as 'select 1'"))
+        await db.execute(text("grant execute on function public.zz_hook() to zz_auth_hook"))
+        with pytest.raises(Exception, match="P3 refused"):
+            await db.execute(text(pr.p3_sql()))
+    finally:
+        await db.rollback()
+
+
+async def test_rollback_touches_only_manifest_tables(db):
+    try:
+        await db.execute(text("create table public.zz_hand_rls (id int)"))
+        await db.execute(text("alter table public.zz_hand_rls enable row level security"))   # RLS set by hand before
+        manifest = await _apply(db)
+        assert "zz_hand_rls" not in manifest and "businesses" in manifest
+        await db.execute(text(pr.rollback_sql(manifest)))
+        rows = dict((await db.execute(text(
+            "select c.relname, c.relrowsecurity from pg_class c join pg_namespace n on n.oid=c.relnamespace "
+            "where n.nspname='public' and c.relname in ('businesses','zz_hand_rls','sales_leads')"))).all())
+        assert rows == {"businesses": False, "zz_hand_rls": True, "sales_leads": True}
+    finally:
+        await db.rollback()
+
+
 async def test_rollback_disables_platform_rls_but_keeps_mia_and_contact_tables(db):
     try:
-        await _apply(db)
-        await db.execute(text(pr.rollback_sql()))
+        manifest = await _apply(db)
+        await db.execute(text(pr.rollback_sql(manifest + ["sales_leads", "mia_email_outbox", "marketing_enquiries"])))
         rows = dict((await db.execute(text(
             "select c.relname, c.relrowsecurity from pg_class c join pg_namespace n on n.oid=c.relnamespace "
             "where n.nspname='public' and c.relname in ('businesses','sales_leads','mia_email_outbox','marketing_enquiries')"))).all())

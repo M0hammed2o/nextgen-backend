@@ -39,7 +39,7 @@ async def clean(db):
     async def wipe():
         for t in (MiaResearchContact, MiaResearchSource, MiaResearchCompany, MiaResearchRun, MiaAiUsage):
             await db.execute(delete(t))
-        await db.execute(delete(SalesLead).where(SalesLead.source == "PUBLIC_RESEARCH"))
+        await db.execute(delete(SalesLead).where(SalesLead.source.in_(("PUBLIC_RESEARCH", "SYNTHETIC"))))
         await db.commit()
         await controls.set_paused(db, False, None, None, NOW)
         await controls.update(db, dict(DEFAULTS), None)
@@ -99,7 +99,7 @@ async def test_promoting_creates_a_lead_that_still_cannot_be_emailed(db, clean):
     lead_id = await research.promote(db, co, None)
     await db.commit()
     lead = await db.get(SalesLead, lead_id)
-    assert lead.source == "PUBLIC_RESEARCH" and co.status == "PROMOTED"
+    assert lead.is_synthetic and lead.source == "SYNTHETIC" and co.status == "PROMOTED"   # simulated research stays synthetic
     assert (await db.execute(select(SalesConsentRecord).where(SalesConsentRecord.lead_id == lead_id))).first() is None
     st = await compliance.get_settings_row(db)
     el = await compliance.email_eligibility(db, lead, now=NOW, settings=st, mode="SIMULATION")
