@@ -226,8 +226,59 @@ No new services and no AI calls (rule classifier, template drafts). With `MIA_EM
 ## Known limitations
 
 - Inbound handling, campaigns and research run in simulation only; nothing has been tested against real IMAP/SMTP, a real website fetch in production, or a real model.
-- Live campaigns need a reviewed migration that widens `ck_sales_campaigns_simulation_only` plus the owner's authorisation.
-- No automated business discovery (needs a paid, approved data source).
+- Live campaigns: the gate now exists (`0058h`, see below); live sending still needs both flags and the owner's per-campaign authorisation.
+- Discovery is built (OSM); it needs an owner-chosen source (Geofabrik extract or own Overpass server) before it can run.
 - Duplicate-delivery risk remains (at-least-once): a crash between the provider accepting a message and the commit re-sends it once after `LEASE` (165 s), with the same Message-ID. A job cancelled at its hard deadline cannot stop an SMTP thread already running; the lease outlives it.
 - The worker has no queue priorities (ARQ). Mia's jobs hold at most 3 of the default 10 job slots (contact mail, e-mail cycle, research), each for at most 60 s, with blocking I/O in threads, so the event loop serving WhatsApp/POS jobs is never blocked.
 - The founder notification goes to `info@`. The owner's personal address was not supplied.
+
+
+## 2026-12-15 (final pass): discovery, website, AI drafting, DB security, calendar, live gate, voice, release
+
+These commits are on `feat/mia-hardening` after `341854c`. All are local until pushed, and nothing is deployed.
+
+| Commit | What |
+|---|---|
+| `6f22e05` | `portfolio.py` rebuilt from the **live** website (`f1280a1`): verbatim client statements. Property and fleet are attributed to GenBridge (Pty) Ltd and held back from campaigns; no commercial arrangement is stated |
+| `d5fd466` | OSM business discovery: 8 sectors; KZN towns first, then the province, configurable nationally; dedupe; directory listing confirmed against the business's own site; budgets. The public FOSSGIS Overpass is refused (it forbids commercial use) |
+| `ea8a1f7` | Hybrid AI drafting (`mail/compose_ai.py`): retrieval of approved knowledge, cited structured output, claim check (citations, times, commitments, names), outbound guard, budget, rules fallback. AI drafts are never auto-sent |
+| `95f26a6` | RLS hardening script v2: a full privilege snapshot (including inherited and implicit PUBLIC function defaults), a per-change restore, and a verified rollback. Test DB: 824 changes applied and rolled back, with identical before/after snapshots |
+| `f95da59`, `df7e254` | `0058h`: consultation calendar (hours, 30-min slots, 15-min buffer, customer confirmation required, reschedule/cancel, 24 h reminder, founder notices) and the live campaign gate (flags, a per-campaign authorisation pinned to a copy hash, a final check before each send, 7-day frequency). Also a model/migration drift test |
+| `89f5609` | `costs.py`: FX 17.61; non-ZA caller-ID Twilio profile |
+| `529bbb5`, `c5a6ae3` | Inbound voice on the mock provider (`accept()`, AI disclosure, no read-back of caller data). **Correction:** the earlier "Twilio mobile understated 7.5×" finding was wrong. 0.0499 USD/min is the ZA caller-ID rate |
+| `eb51cea` | `docs/MIA_RELEASE_PLAN.md`: PR and merge order, env vars, activation gates, rollback |
+
+**Website, corrected:** the live site is backend `marketing_site/dist`, built from website `f1280a1` (branch `redesign/2026-enterprise`), **not** website `main`. Draft PR M0hammed2o/nextgen-website#1 (`reconcile/main-to-live`) makes `main` equal to the live tree and changes nothing live.
+
+**Migrations:** `0058h_mia_live_ready` (head of this line). Its upgrade/downgrade round trip was checked on the test DB. The downgrade refuses while LIVE campaigns exist.
+
+**Costs, Derived at R17.61/USD:** an inbound/outbound 5-minute mobile call costs about R6.12 on a Twilio ZA number, about R3.66 on an SA SIP trunk, and about R34.74 on Twilio with a non-ZA caller ID. Nothing has been purchased.
+
+**Owner actions:** see `docs/MIA_RELEASE_PLAN.md` §4.
+
+### Final security review and fixes (2026-12-15/16)
+
+An independent read-only reviewer found 0 Critical/High, 3 Medium and 6 Low issues (BUG-0299). M1–M3 and L3–L5 are fixed in backend `e3d789e` and admin `379cede`; L1, L2 and L6 remain open (Low).
+
+**Admin suite (`feat/mia-dashboard`):**
+- `8bb07a6`: consultation confirm requires the customer-agreed and own-calendar boxes; meeting format; reschedule; cancel reason; live authorise/revoke with the copy fingerprint shown; Discovery on/off.
+- `015231e`: mobile action layout; LIVE pill.
+- `379cede`: reschedule also requires the own-calendar box.
+
+**Tests (local, 2026-12-16):**
+
+| Suite | Result |
+|---|---|
+| Backend outside the integration tier (unit + replay) | 4251 passed, 0 failed, 90 skipped (after `e3d789e`) |
+| Integration tier (real Postgres 16 as a non-superuser, NOBYPASSRLS owner) | 485 passed, 1 skipped (before `e3d789e`). After `e3d789e`: Mia campaigns + consultations 35/35; the Mia/sales/research/marketing unit set 438/0 |
+| Admin | typecheck clean; vitest 216/216; build OK |
+| Playwright (API mocked; 1440, 820, 390 px) | 18/18 passed; 78 screenshots in `v9/e2e-tests/evidence/mia-2026-12-15/` |
+
+**Access boundary:**
+- By grep, the manager and staff apps have no Mia or sales-assistant routes or calls.
+- In the backend, every Mia router depends on `sales_admin`, which is `require_super_admin`.
+- In the admin suite, the Mia routes are wrapped in `RoleRoute SUPER_ADMIN`.
+
+**Not verified:**
+- No real backend round trip from the browser.
+- A successful live authorisation (the flags are off by design).
