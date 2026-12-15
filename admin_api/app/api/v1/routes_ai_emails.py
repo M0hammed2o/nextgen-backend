@@ -21,6 +21,7 @@ from admin_api.app.schemas.ai_emails import (
     LeadResponse,
     LeadUpdateRequest,
 )
+from admin_api.app.services.ai_email_suppression import blocked_lead_ids, suppression_for
 from admin_api.app.services.ai_emails_import import apply_confirm, create_import_preview
 from backend.app.core.errors import AppError, NotFoundError
 from backend.app.core.pagination import OffsetParams, PaginatedResponse, PaginationMeta
@@ -117,6 +118,7 @@ async def import_confirm(
         updated_count=counts["updated_count"],
         skipped_count=counts["skipped_count"],
         created_lead_ids=counts["created_lead_ids"],
+        suppressed_count=counts.get("suppressed_count", 0),
     )
 
 
@@ -153,6 +155,11 @@ async def list_leads(
     if has_email is not None:
         no_email = or_(AiEmailLead.email.is_(None), AiEmailLead.email == "")
         filters.append(~no_email if has_email else no_email)
+        if has_email:
+            # The send list never includes anybody on the Mia do-not-contact list (sales_suppressions).
+            blocked = await blocked_lead_ids(db)
+            if blocked:
+                filters.append(AiEmailLead.id.notin_(blocked))
     if phone_outreach_completed is not None:
         filters.append(AiEmailLead.phone_outreach_completed == phone_outreach_completed)
     if search:
@@ -193,6 +200,22 @@ async def get_lead(
     if not lead:
         raise NotFoundError("Lead", str(lead_id))
     return LeadDetailResponse.model_validate(lead)
+
+
+@router.get("/leads/{lead_id}/send-eligibility")
+async def lead_send_eligibility(
+    lead_id: uuid.UUID,
+    user: AuthUser = Depends(require_super_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Whether this lead may be e-mailed: not opted out here, not unsubscribed, and not on the Mia do-not-contact list
+    (checked by e-mail address AND number). The future sender must call the same check (assert_sendable)."""
+    lead = (await db.execute(select(AiEmailLead).where(AiEmailLead.id == lead_id))).scalar_one_or_none()
+    if not lead:
+        raise NotFoundError("Lead", str(lead_id))
+    codes = (["DO_NOT_CONTACT"] if lead.do_not_contact else []) + (["UNSUBSCRIBED"] if lead.unsubscribed_at else [])
+    codes += await suppression_for(db, email=lead.email, phone=lead.phone)
+    return {"lead_id": str(lead_id), "eligible": not codes, "codes": codes}
 
 
 @router.patch("/leads/{lead_id}", response_model=LeadDetailResponse)

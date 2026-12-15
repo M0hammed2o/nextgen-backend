@@ -47,6 +47,7 @@ class ImportConfirmResponse(BaseModel):
     updated_count: int
     skipped_count: int
     created_lead_ids: list[str]
+    suppressed_count: int = 0   # imported but force-flagged do_not_contact: on the Mia do-not-contact list
 
 
 # ── Leads ─────────────────────────────────────────────────────────────────────

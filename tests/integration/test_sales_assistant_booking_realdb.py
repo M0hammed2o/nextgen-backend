@@ -21,6 +21,7 @@ from tests.integration.test_sales_assistant_realdb import (  # noqa: F401  (fixt
     BASE,
     SAST,
     T0,
+    at,
     _admin,
     _call,
     _client,
@@ -158,24 +159,24 @@ async def test_slots_follow_the_reps_hours_and_still_respect_holidays(db, clean)
     await service.set_rep_hours(db, rep.id, [{"weekday": 5, "start": "09:00", "end": "12:00"}, {"weekday": 0, "start": "13:00", "end": "17:00"}], None)
     await db.commit()
     mock = cal.get_calendar("MOCK")
-    monday, saturday = datetime(2026, 12, 7, 0, 0, tzinfo=SAST), datetime(2026, 12, 12, 0, 0, tzinfo=SAST)
-    at = lambda day, h, m=0: day.replace(hour=h, minute=m)   # noqa: E731
+    monday, saturday = at(6, 0, 0), at(11, 0, 0)
+    hm = lambda day, h, m=0: day.replace(hour=h, minute=m)   # noqa: E731
     ok = lambda r, s: cal.check_slot(mock, db, r.id, s, 30, T0)   # noqa: E731
-    assert (await ok(rep, at(saturday, 10)))[0] is True                       # Saturday morning: this rep works it
-    assert (await ok(rep, at(saturday, 11, 45)))[:2] == (False, "OUTSIDE_DEMO_HOURS")   # would end 12:15
-    assert (await ok(rep, at(monday, 10)))[:2] == (False, "OUTSIDE_DEMO_HOURS")        # before this rep's 13:00 start
-    assert (await ok(rep, at(monday, 13)))[0] is True
+    assert (await ok(rep, hm(saturday, 10)))[0] is True                       # Saturday morning: this rep works it
+    assert (await ok(rep, hm(saturday, 11, 45)))[:2] == (False, "OUTSIDE_DEMO_HOURS")   # would end 12:15
+    assert (await ok(rep, hm(monday, 10)))[:2] == (False, "OUTSIDE_DEMO_HOURS")        # before this rep's 13:00 start
+    assert (await ok(rep, hm(monday, 13)))[0] is True
     tuesday = monday + timedelta(days=1)
-    assert (await ok(rep, at(tuesday, 10)))[:2] == (False, "OUTSIDE_DEMO_HOURS")       # no row for Tuesday: not a working day
-    assert (await ok(plain, at(tuesday, 10)))[0] is True and (await ok(plain, at(saturday, 10)))[:2] == (False, "OUTSIDE_DEMO_HOURS")
+    assert (await ok(rep, hm(tuesday, 10)))[:2] == (False, "OUTSIDE_DEMO_HOURS")       # no row for Tuesday: not a working day
+    assert (await ok(plain, hm(tuesday, 10)))[0] is True and (await ok(plain, hm(saturday, 10)))[:2] == (False, "OUTSIDE_DEMO_HOURS")
     # alternatives are offered inside the rep's own hours
-    _, _, alts = await cal.check_slot(mock, db, rep.id, at(tuesday, 10), 30, T0)
+    _, _, alts = await cal.check_slot(mock, db, rep.id, hm(tuesday, 10), 30, T0)
     rep_hours = await cal.rep_hours(db, rep.id)
     assert alts and all(cal.slot_reason(a, 30, T0, hours=rep_hours) is None for a in alts)
     # a public holiday on a configured Saturday still blocks it
-    await service.update_settings(db, {"public_holidays": ["2026-12-12"]}, None)
+    await service.update_settings(db, {"public_holidays": [saturday.date().isoformat()]}, None)
     await db.commit()
-    assert (await ok(rep, at(saturday, 10)))[:2] == (False, "OUTSIDE_DEMO_HOURS")
+    assert (await ok(rep, hm(saturday, 10)))[:2] == (False, "OUTSIDE_DEMO_HOURS")
 
 
 async def test_availability_grid_uses_the_reps_hours(db, clean):

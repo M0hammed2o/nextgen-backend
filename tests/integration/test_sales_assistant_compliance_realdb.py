@@ -35,6 +35,7 @@ from tests.integration.test_sales_assistant_realdb import (  # noqa: F401  (fixt
     PAST,
     SAST,
     T0,
+    at,
     _admin,
     _call,
     _client,
@@ -275,7 +276,7 @@ def test_rotation_misconfiguration_is_refused(monkeypatch):
 
 # ── AI Email Outreach honours the do-not-contact list ────────────────────────
 
-@pytest.mark.skip(reason="BLOCKED on production main: exercises the AI Email Outreach suppression integration (import-confirm / send-list routes) that exists only on the unreleased release candidate. Re-enable when that candidate merges (see docs/MIA_IMPLEMENTATION_LEDGER.md).")
+
 async def test_ai_email_outreach_never_emails_somebody_on_the_suppression_list(db, clean):
     admin = await _admin(db)
     await service.add_suppression(db, phone="082 555 0301", email=None, reason="OPT_OUT_REQUEST", note=None, actor=admin.id)
@@ -303,7 +304,7 @@ async def test_ai_email_outreach_never_emails_somebody_on_the_suppression_list(d
     await assert_sendable(db, fine)
 
 
-@pytest.mark.skip(reason="BLOCKED on production main: exercises the AI Email Outreach suppression integration (import-confirm / send-list routes) that exists only on the unreleased release candidate. Re-enable when that candidate merges (see docs/MIA_IMPLEMENTATION_LEDGER.md).")
+
 async def test_ai_email_import_confirm_flags_suppressed_contacts(db, clean):
     admin = await _admin(db)
     await service.add_suppression(db, phone="082 555 0311", email=None, reason="OPT_OUT_REQUEST", note=None, actor=admin.id)
@@ -328,7 +329,7 @@ async def test_ai_email_import_confirm_flags_suppressed_contacts(db, clean):
         await db.commit()
 
 
-@pytest.mark.skip(reason="BLOCKED on production main: exercises the AI Email Outreach suppression integration (import-confirm / send-list routes) that exists only on the unreleased release candidate. Re-enable when that candidate merges (see docs/MIA_IMPLEMENTATION_LEDGER.md).")
+
 async def test_ai_email_send_list_fails_closed_when_the_lookup_key_is_missing(db, clean, monkeypatch):
     admin = await _admin(db)
     await service.add_suppression(db, phone="082 555 0321", email=None, reason="OPT_OUT_REQUEST", note=None, actor=admin.id)
@@ -424,7 +425,7 @@ async def test_a_due_callback_still_respects_the_attempt_cap(db, clean):
     await _call(db, lead, "BUSY_CALLBACK")
     await db.execute(update(SalesLead).where(SalesLead.id == lead.id).values(call_attempts=3))
     await db.commit()
-    due = await _call(db, lead, "INTERESTED_RESTAURANT_OWNER", at=datetime(2026, 12, 8, 10, 0, tzinfo=SAST))
+    due = await _call(db, lead, "INTERESTED_RESTAURANT_OWNER", at=at(7, 10, 0))
     assert due.status == "BLOCKED" and "MAX_ATTEMPTS_REACHED" in due.blocked_codes and "CALLBACK_NOT_DUE" not in due.blocked_codes
 
 
@@ -432,18 +433,18 @@ async def test_the_calling_window_covers_the_whole_call(db, clean):
     lead = await _lead(db)
     await service.update_settings(db, {"max_call_seconds": 480}, None)
     await db.commit()
-    at = lambda h, m: datetime(2026, 12, 1, h, m, tzinfo=SAST)   # noqa: E731  Tuesday, default window 09:00-17:00
-    late = await _call(db, lead, "INTERESTED_RESTAURANT_OWNER", at=at(16, 55))
+    tue = lambda h, m: at(0, h, m)   # noqa: E731  Tuesday, default window 09:00-17:00
+    late = await _call(db, lead, "INTERESTED_RESTAURANT_OWNER", at=tue(16, 55))
     assert late.status == "BLOCKED" and late.blocked_codes == ["CALL_WOULD_END_AFTER_WINDOW"]
-    inside = await _call(db, lead, "INTERESTED_RESTAURANT_OWNER", at=at(16, 50))        # ends 16:58 at the latest
+    inside = await _call(db, lead, "INTERESTED_RESTAURANT_OWNER", at=tue(16, 50))        # ends 16:58 at the latest
     assert inside.status == "COMPLETED"
 
 
 async def test_next_window_respects_the_call_length(db, clean):
     st = await compliance.get_settings_row(db)
-    nxt = compliance.next_window_open(datetime(2026, 12, 1, 16, 55, tzinfo=SAST), st, st.max_call_seconds)
+    nxt = compliance.next_window_open(at(0, 16, 55), st, st.max_call_seconds)
     # first slot of the next working morning on the 15-minute grid: the whole 8-minute call fits, tonight's 16:55 does not
-    assert datetime(2026, 12, 2, 9, 0, tzinfo=SAST) <= nxt < datetime(2026, 12, 2, 9, 15, tzinfo=SAST)
+    assert at(1, 9, 0) <= nxt < at(1, 9, 15)
 
 
 # ── NCC opt-out registry import (file only) ──────────────────────────────────

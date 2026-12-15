@@ -149,7 +149,7 @@ async def test_a_campaign_batch_survives_a_slot_race_for_one_lead(db, clean, mon
 
 async def test_ad_hoc_holidays_block_demo_slots_too(db, clean):
     rep = await _admin(db)
-    day = (T0 + timedelta(days=2)).date()   # Thursday 3 Dec 2026
+    day = (T0 + timedelta(days=2)).date()   # Thursday
     slot = datetime(day.year, day.month, day.day, 10, 0, tzinfo=SAST)
     ok, _, _ = await cal.check_slot(cal.get_calendar("MOCK"), db, rep.id, slot, 30, T0)
     assert ok
