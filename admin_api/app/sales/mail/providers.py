@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import imaplib
+import re
 import ssl
 from dataclasses import dataclass, field
 from email.message import EmailMessage
 from typing import Protocol
+
+MAX_FETCH = 1_000_000
 
 
 @dataclass
@@ -88,6 +91,14 @@ class ImapMailbox:
             uids = [int(u) for u in (data[0] or b"").split() if int(u) > start][:limit]
             out: list[RawMessage] = []
             for uid in uids:
+                typ, sz = m.uid("FETCH", str(uid), "(RFC822.SIZE)")
+                size = int(re.search(rb"RFC822\.SIZE (\d+)", sz[0] or b"0").group(1)) if typ == "OK" and sz and sz[0] else 0
+                if size > MAX_FETCH:   # headers only: the parser records it as too large to read
+                    typ, parts = m.uid("FETCH", str(uid), "(BODY.PEEK[HEADER])")
+                    raw = next((p[1] for p in parts if isinstance(p, tuple)), None)
+                    if typ == "OK" and raw:
+                        out.append(RawMessage(uid, raw + b"\r\n[message too large to read: " + str(size).encode() + b" bytes]\r\n"))
+                    continue
                 typ, parts = m.uid("FETCH", str(uid), "(BODY.PEEK[])")
                 raw = next((p[1] for p in parts if isinstance(p, tuple)), None)
                 if typ == "OK" and raw:

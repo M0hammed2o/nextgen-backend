@@ -46,7 +46,8 @@ BEGIN
   SELECT string_agg(c.relname, ', ') INTO bad
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
    WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
-     AND NOT pg_has_role(current_user, c.relowner, 'USAGE');
+     AND NOT pg_has_role(current_user, c.relowner, 'USAGE')
+     AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = c.oid AND d.deptype = 'e');
   IF bad IS NOT NULL THEN
     RAISE EXCEPTION '0058e refused: role % neither owns nor bypasses RLS on: %. Enabling RLS would lock the application out.', current_user, bad;
   END IF;

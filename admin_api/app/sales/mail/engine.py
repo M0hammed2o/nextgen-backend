@@ -158,23 +158,27 @@ async def _cancel_queued(db: AsyncSession, *, thread_id=None, to_hash: str | Non
 
 # ── ingest ──────────────────────────────────────────────────────────────────
 
-async def _handle_bounce(db: AsyncSession, p: ParsedEmail, now: datetime) -> None:
+async def _handle_bounce(db: AsyncSession, p: ParsedEmail, now: datetime) -> str:
+    """Acts only on a delivery report for a message WE sent (matched by its Message-ID), and only ever on the address
+    we recorded for that message. Anyone can forge a mailer-daemon email; an unmatched report changes nothing."""
     b = p.bounce
     row = None
     if b.original_message_id:
-        row = (await db.execute(select(MiaEmailOutbox).where(MiaEmailOutbox.message_id == b.original_message_id))).scalar_one_or_none()
-    if row is None and b.recipient:
-        row = (await db.execute(select(MiaEmailOutbox).where(MiaEmailOutbox.to_hash == _hash(b.recipient), MiaEmailOutbox.status == "SENT")
-                                .order_by(MiaEmailOutbox.sent_at.desc()).limit(1))).scalar_one_or_none()
-    if row is not None and b.permanent:
-        row.status, row.bounced_at = "BOUNCED", now
-        row.bounce_detail = f"{b.status or 'unknown'} permanent"[:300]
-    elif row is not None:
+        row = (await db.execute(select(MiaEmailOutbox).where(MiaEmailOutbox.message_id == b.original_message_id,
+                                                             MiaEmailOutbox.status == "SENT"))).scalar_one_or_none()
+    if row is None:
+        logger.info("mia mail: delivery report not matching a sent message ignored")
+        return "bounce_unmatched"
+    if not b.permanent:
         row.bounce_detail = f"{b.status or 'unknown'} temporary"[:300]
-    addr = b.recipient or (identity.dec(row.to_enc) if row is not None else None)
-    if b.permanent and addr:
+        return "bounce"
+    row.status, row.bounced_at = "BOUNCED", now
+    row.bounce_detail = f"{b.status or 'unknown'} permanent"[:300]
+    addr = identity.dec(row.to_enc)
+    if row.kind in CUSTOMER_KINDS and addr:
         await service.add_suppression(db, phone=None, email=addr, reason="HARD_BOUNCE", note="delivery report", actor=None)
         await _cancel_queued(db, to_hash=_hash(addr), why="address bounced permanently")
+    return "bounce"
 
 
 async def ingest_one(db: AsyncSession, settings, raw: bytes, uid: int | None, now: datetime, *, model: ModelClassifier | None,
@@ -182,13 +186,13 @@ async def ingest_one(db: AsyncSession, settings, raw: bytes, uid: int | None, no
     p = parse(raw, now=now)
     if (await db.execute(select(MiaEmailMessage.id).where(MiaEmailMessage.message_id == p.message_id))).scalar_one_or_none():
         return "duplicate"
-    if p.from_addr and p.from_addr == settings.MIA_FROM_ADDRESS.lower():
-        return "own"
     c: Classification = await classify(p, model)
+    if p.from_addr and p.from_addr == settings.MIA_FROM_ADDRESS.lower():
+        c.escalate, c.reasons = True, c.reasons + ["claims to be from Mia's own address (possible forgery)"]
     if c.category == "BOUNCE":
-        await _handle_bounce(db, p, now)
-        return "bounce"
+        return await _handle_bounce(db, p, now)
     thread = await _find_thread(db, p)
+    spoof = False
     if thread is None:
         thread = MiaEmailThread(
             id=uuid.uuid4(), subject_enc=identity.enc(p.subject), counterpart_email_enc=identity.enc(p.from_addr or ""),
@@ -198,7 +202,9 @@ async def ingest_one(db: AsyncSession, settings, raw: bytes, uid: int | None, no
         db.add(thread)
         await db.flush()      # no ORM relationship: the thread row must exist before its messages/outbox rows
     elif thread.counterpart_email_hash != (_hash(p.from_addr) or ""):
-        # A reply into an existing conversation from a DIFFERENT address: possible spoofing; never act on it alone.
+        # A reply into an existing conversation from a DIFFERENT address: possible spoofing. It is recorded and a
+        # person is told; it changes nothing in the conversation (no cancel, no unsubscribe, no status change).
+        spoof = True
         c.escalate, c.reasons = True, c.reasons + ["sender differs from the conversation's address"]
     db.add(MiaEmailMessage(
         thread_id=thread.id, direction="IN", message_id=p.message_id, in_reply_to=p.in_reply_to, references=p.references or None,
@@ -206,6 +212,10 @@ async def ingest_one(db: AsyncSession, settings, raw: bytes, uid: int | None, no
         attachments=p.attachments or None, received_at=p.date or now, classification=c.category, confidence=c.confidence,
         classifier=c.classifier, injection_flags=c.injection_flags or None, is_auto_reply=p.auto_reply, imap_uid=uid,
     ))
+    if spoof:
+        await db.flush()
+        await _notify_escalation(db, settings, thread, c, p, now, simulated, reason="; ".join(c.reasons)[:300])
+        return "escalated"
     thread.last_message_at = thread.last_inbound_at = now
     thread.category = c.category if c.category not in ("AUTO_REPLY", "OTHER") else (thread.category or c.category)
     await db.flush()
@@ -228,10 +238,7 @@ async def ingest_one(db: AsyncSession, settings, raw: bytes, uid: int | None, no
     if c.escalate or on_list:
         reason = "; ".join((["on the do-not-contact list: a person must decide whether to answer"] if on_list else []) + c.reasons)[:300]
         thread.status, thread.escalation_reason = "ESCALATED", reason
-        _founder(db, settings, thread, f"Needs a person: {c.category.replace('_', ' ').lower()}",
-                 [f"Category: {c.category}", f"Why: {reason}", f"From: {p.from_name or ''} <{p.from_addr}>",
-                  f"Subject: {p.subject}", "", "Message (untrusted, as received):", p.new_text[:3000]], now, simulated)
-        audit(db, None, "mail.escalated", "mia_email_thread", thread.id, {"category": c.category, "flags": c.injection_flags})
+        await _notify_escalation(db, settings, thread, c, p, now, simulated, reason=reason)
         return "escalated"
     prior_out = (await db.execute(select(func.count(MiaEmailMessage.id)).where(MiaEmailMessage.thread_id == thread.id,
                                                                                MiaEmailMessage.direction == "OUT"))).scalar_one()
@@ -253,6 +260,24 @@ async def ingest_one(db: AsyncSession, settings, raw: bytes, uid: int | None, no
     return "drafted"
 
 
+NOTIFY_PER_SENDER_PER_DAY = 3
+
+
+async def _notify_escalation(db, settings, thread, c, p, now, simulated, *, reason: str) -> None:
+    """Founder notification, at most NOTIFY_PER_SENDER_PER_DAY per sender address per 24 h (a flood still lands in the
+    escalation queue, it just doesn't flood the founder's inbox)."""
+    recent = (await db.execute(select(func.count(MiaEmailOutbox.id)).join(MiaEmailThread, MiaEmailOutbox.thread_id == MiaEmailThread.id)
+                               .where(MiaEmailOutbox.kind == "FOUNDER_NOTIFICATION",
+                                      MiaEmailThread.counterpart_email_hash == (_hash(p.from_addr) or ""),
+                                      MiaEmailOutbox.created_at >= now - timedelta(hours=24)))).scalar_one()
+    if recent < NOTIFY_PER_SENDER_PER_DAY:
+        _founder(db, settings, thread, f"Needs a person: {c.category.replace('_', ' ').lower()}",
+                 [f"Category: {c.category}", f"Why: {reason}", f"From: {p.from_name or ''} <{p.from_addr}>",
+                  f"Subject: {p.subject}", "", "Message (untrusted, as received):", p.new_text[:3000]], now, simulated)
+    audit(db, None, "mail.escalated", "mia_email_thread", thread.id, {"category": c.category, "flags": c.injection_flags,
+                                                                       "notified": recent < NOTIFY_PER_SENDER_PER_DAY})
+
+
 async def _free_slots(db: AsyncSession, settings, now: datetime) -> list[datetime]:
     if not settings.MIA_CONSULTATION_REP_ID:
         return []
@@ -266,13 +291,17 @@ async def _free_slots(db: AsyncSession, settings, now: datetime) -> list[datetim
         return []
 
 
-async def ingest(db: AsyncSession, settings, mailbox: Mailbox, now: datetime, *, model: ModelClassifier | None = None) -> dict:
+async def ingest(db: AsyncSession, settings, mailbox: Mailbox, now: datetime, *, model: ModelClassifier | None = None,
+                 clock=time.monotonic) -> dict:
+    started = clock()
     st = await _state(db)
     res = await mailbox.fetch_since(st.last_uid, st.uidvalidity, FETCH_LIMIT)
     if res.uidvalidity != st.uidvalidity:
         st.uidvalidity, st.last_uid = res.uidvalidity, 0      # mailbox was rebuilt: Message-ID de-duplication protects us
     counts: dict[str, int] = {}
     for m in res.messages:
+        if clock() - started > RUN_BUDGET_SECONDS:
+            break                       # last_uid not advanced past this message: picked up next cycle
         async with db.begin_nested():
             try:
                 outcome = await ingest_one(db, settings, m.raw, m.uid, now, model=model, simulated=mailbox.simulated)
@@ -378,7 +407,8 @@ async def approve(db: AsyncSession, row: MiaEmailOutbox, actor: uuid.UUID, now: 
     if body is not None:
         to = identity.dec(row.to_enc)
         row.body_enc = identity.enc(body)
-        row.guard_flags = outbound_flags(body, counterparty=to) or None
+        from admin_api.app.sales import knowledge_base as kb
+        row.guard_flags = outbound_flags(body, counterparty=to, product_key=kb.detect_product(body)) or None
     if row.guard_flags and not acknowledge_flags:
         raise AppError("GUARD_FLAGS", "This draft has safety flags; edit it or confirm you have checked them", 409,
                        details={"flags": row.guard_flags})

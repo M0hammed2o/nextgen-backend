@@ -16,6 +16,8 @@ from email.message import EmailMessage
 from email.utils import getaddresses, parsedate_to_datetime
 
 MAX_BODY = 20_000
+MAX_RAW = 1_000_000        # larger messages: headers only (body replaced by a note)
+MAX_HTML = 200_000
 _MSGID = re.compile(r"<[^<>\s]+>")
 _TAGS = re.compile(r"<[^>]+>")
 _SCRIPTS = re.compile(r"<(script|style)\b.*?</\1>", re.I | re.S)
@@ -56,8 +58,25 @@ def _ids(value: str | None) -> list[str]:
     return _MSGID.findall(value or "")
 
 
+def _drop_scripts(s: str) -> str:
+    """Remove <script>/<style> blocks in one linear pass (a backtracking regex is quadratic on unclosed tags)."""
+    low, out, i = s.lower(), [], 0
+    while True:
+        j = min((k for k in (low.find("<script", i), low.find("<style", i)) if k != -1), default=-1)
+        if j == -1:
+            out.append(s[i:])
+            return " ".join(out)
+        out.append(s[i:j])
+        tag = "</script" if low.startswith("<script", j) else "</style"
+        end = low.find(tag, j)
+        if end == -1:
+            return " ".join(out)          # unclosed: drop the rest
+        close = low.find(">", end)
+        i = len(s) if close == -1 else close + 1
+
+
 def _html_to_text(s: str) -> str:
-    s = _SCRIPTS.sub(" ", s)
+    s = _drop_scripts(s[:MAX_HTML])
     s = re.sub(r"<br\s*/?>|</p>|</div>|</li>", "\n", s, flags=re.I)
     return html.unescape(_TAGS.sub(" ", s))
 
@@ -104,16 +123,29 @@ def _bounce(msg: EmailMessage, from_addr: str | None) -> Bounce | None:
     orig = None
     for part in msg.walk():
         if part.get_content_type() in ("message/rfc822", "text/rfc822-headers"):
-            m = _ORIG_MSGID.search(part.as_string())
-            if m:
-                orig = m.group(1)
+            try:
+                content = part.get_content()          # decoded (quoted-printable soft breaks removed)
+            except Exception:
+                content = (part.get_payload(decode=True) or b"").decode("utf-8", "replace")
+            if not isinstance(content, str):          # message/rfc822 -> the embedded message
+                orig = (_ids(str(content.get("Message-ID", ""))) or [None])[0]
+            else:
+                m = _ORIG_MSGID.search(content)
+                orig = m.group(1) if m else None
+            if orig:
                 break
     return Bounce(permanent=bool(status and status.startswith("5")), status=status,
                   recipient=(rcpt or "").strip("<>").lower() or None, original_message_id=orig)
 
 
 def parse(raw: bytes, *, now: datetime | None = None) -> ParsedEmail:
-    msg: EmailMessage = message_from_bytes(raw, policy=policy.default)  # type: ignore[assignment]
+    too_big = len(raw) > MAX_RAW
+    if too_big:
+        head = raw.split(b"\r\n\r\n", 1)[0] if b"\r\n\r\n" in raw[:MAX_RAW] else raw[:MAX_RAW].split(b"\n\n", 1)[0]
+        raw_for_parse = head[:MAX_RAW] + b"\r\n\r\n[message too large to read: " + str(len(raw)).encode() + b" bytes]\r\n"
+    else:
+        raw_for_parse = raw
+    msg: EmailMessage = message_from_bytes(raw_for_parse, policy=policy.default)  # type: ignore[assignment]
     from_list = getaddresses([str(msg.get("From", ""))])
     from_name, from_addr = (from_list[0] if from_list else ("", ""))
     from_addr = (from_addr or "").strip().lower() or None

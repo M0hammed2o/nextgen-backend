@@ -154,3 +154,18 @@ def test_outbound_guard_flags(bad, flag):
 
 def test_outbound_guard_requires_ai_disclosure():
     assert "NO_AI_DISCLOSURE" in guard.outbound_flags("Hello from the team", counterparty=None)
+
+
+def test_oversized_message_is_read_as_headers_only():
+    from admin_api.app.sales.mail import parse as pm
+    big = raw("x" * (pm.MAX_RAW + 10)).as_bytes()
+    p = parse(big)
+    assert "too large to read" in p.text and len(p.text) < 200 and p.message_id == "<abc@example.co.za>"
+
+
+def test_pathological_html_is_bounded():
+    import time as t
+    from admin_api.app.sales.mail.parse import _html_to_text
+    s = t.monotonic()
+    _html_to_text("<script" * 200_000)
+    assert t.monotonic() - s < 2
