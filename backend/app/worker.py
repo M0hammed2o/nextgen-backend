@@ -19,6 +19,7 @@ The bot pipeline (pipeline.py, state_machine.py, etc.) is NOT modified.
 The worker wrapper provides the DB session; the pipeline handles everything else.
 """
 
+import asyncio
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -710,9 +711,16 @@ async def send_due_marketing_enquiry_emails(ctx) -> None:
         return
     from backend.app.db.session import async_session_factory
 
-    try:
+    from backend.app.marketing.mailer import HARD_DEADLINE_SECONDS
+
+    async def _run():
         async with async_session_factory() as db:
             await send_due(db, settings)
+
+    try:
+        await asyncio.wait_for(_run(), HARD_DEADLINE_SECONDS)
+    except asyncio.TimeoutError:
+        logger.warning("marketing enquiry email sweep hit its hard deadline; leased rows recover after mailer.LEASE")
     except Exception:
         logger.exception("marketing enquiry email sweep failed")
 
@@ -728,11 +736,19 @@ async def run_mia_email_cycle(ctx) -> None:
     from admin_api.app.sales.mail.providers import get_providers
     from backend.app.db.session import async_session_factory
 
+    from backend.app.marketing.mailer import HARD_DEADLINE_SECONDS
+
     mailbox, sender = get_providers(settings)
-    try:
+
+    async def _run():
         async with async_session_factory() as db:
-            res = await mia_mail.run_cycle(db, settings, mailbox, sender)
+            return await mia_mail.run_cycle(db, settings, mailbox, sender)
+
+    try:
+        res = await asyncio.wait_for(_run(), HARD_DEADLINE_SECONDS)
         logger.info("mia email cycle: %s", res)
+    except asyncio.TimeoutError:
+        logger.warning("mia email cycle hit its hard deadline; leased rows recover after mailer.LEASE")
     except Exception:
         logger.exception("mia email cycle failed")
 
@@ -762,8 +778,8 @@ class WorkerSettings:
 
     cron_jobs = [
         # Website contact form emails — every minute (no-op unless enabled + SMTP configured).
-        cron(send_due_marketing_enquiry_emails, second=15, run_at_startup=False),
-        cron(run_mia_email_cycle, minute=set(range(1, 60, 2)), second=40, run_at_startup=False),
+        cron(send_due_marketing_enquiry_emails, second=15, run_at_startup=False, timeout=60),
+        cron(run_mia_email_cycle, minute=set(range(1, 60, 2)), second=40, run_at_startup=False, timeout=60),
         # Deliver pending outbox messages — every 5 seconds.
         cron(
             run_outbox_batch,

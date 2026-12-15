@@ -43,8 +43,16 @@ logger = logging.getLogger("nextgen.marketing.mailer")
 
 MAX_ATTEMPTS = 8
 BATCH = 20
-LEASE = timedelta(minutes=10)
-RUN_BUDGET_SECONDS = 45
+RUN_BUDGET_SECONDS = 45          # soft: checked between messages, stops claiming new work
+HARD_DEADLINE_SECONDS = 55       # hard: the worker cancels the coroutine (asyncio.wait_for) and ARQ's cron timeout is 60
+# SMTP runs in a thread (asyncio.to_thread). Cancelling the coroutine does NOT stop that thread: it runs until it
+# finishes or a socket operation times out. SMTP_TIMEOUT bounds each blocking operation; an SMTP send is at most
+# SMTP_MAX_OPS of them (connect, STARTTLS, EHLO, AUTH, MAIL, RCPT, DATA). The lease must outlive the slowest possible
+# abandoned thread, or a row could be re-sent while the first attempt is still in flight; beyond that it should be
+# as short as possible so a crashed run is recovered quickly (was 10 min).
+SMTP_TIMEOUT = 15
+SMTP_MAX_OPS = 7
+LEASE = timedelta(seconds=SMTP_TIMEOUT * SMTP_MAX_OPS + 60)
 
 
 def smtp_configured(settings) -> bool:
@@ -54,11 +62,11 @@ def smtp_configured(settings) -> bool:
 def _send_sync(settings, msg: EmailMessage) -> None:
     ctx = ssl.create_default_context()
     if settings.MIA_SMTP_PORT == 465:
-        with smtplib.SMTP_SSL(settings.MIA_SMTP_HOST, settings.MIA_SMTP_PORT, context=ctx, timeout=20) as s:
+        with smtplib.SMTP_SSL(settings.MIA_SMTP_HOST, settings.MIA_SMTP_PORT, context=ctx, timeout=SMTP_TIMEOUT) as s:
             s.login(settings.MIA_SMTP_USERNAME, settings.MIA_SMTP_PASSWORD)
             s.send_message(msg)
     else:
-        with smtplib.SMTP(settings.MIA_SMTP_HOST, settings.MIA_SMTP_PORT, timeout=20) as s:
+        with smtplib.SMTP(settings.MIA_SMTP_HOST, settings.MIA_SMTP_PORT, timeout=SMTP_TIMEOUT) as s:
             s.starttls(context=ctx)
             s.login(settings.MIA_SMTP_USERNAME, settings.MIA_SMTP_PASSWORD)
             s.send_message(msg)

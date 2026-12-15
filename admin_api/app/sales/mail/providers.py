@@ -11,6 +11,7 @@ import asyncio
 import imaplib
 import re
 import ssl
+import time
 from dataclasses import dataclass, field
 from email.message import EmailMessage
 from typing import Protocol
@@ -72,6 +73,13 @@ class SimulatedSender:
         self.sent.append(msg)
 
 
+# Each blocking IMAP operation is bounded by IMAP_TIMEOUT; a fetch stops taking new messages after
+# IMAP_FETCH_BUDGET_SECONDS. The thread cannot be cancelled from asyncio, so these bound how long it can outlive
+# a cancelled cycle (engine reads only the UIDs it actually processed, so a partial fetch loses nothing).
+IMAP_TIMEOUT = 15
+IMAP_FETCH_BUDGET_SECONDS = 20
+
+
 class ImapMailbox:
     """Read-only IMAP over TLS. Fetches with BODY.PEEK (does not mark messages read) by UID; never deletes or moves."""
     name = "IMAP"
@@ -80,8 +88,9 @@ class ImapMailbox:
     def __init__(self, host: str, port: int, username: str, password: str, folder: str = "INBOX"):
         self.host, self.port, self.username, self._password, self.folder = host, port, username, password, folder
 
-    def _fetch_sync(self, last_uid: int, uidvalidity: int | None, limit: int) -> FetchResult:
-        with imaplib.IMAP4_SSL(self.host, self.port, ssl_context=ssl.create_default_context(), timeout=30) as m:
+    def _fetch_sync(self, last_uid: int, uidvalidity: int | None, limit: int, clock=time.monotonic) -> FetchResult:
+        started = clock()
+        with imaplib.IMAP4_SSL(self.host, self.port, ssl_context=ssl.create_default_context(), timeout=IMAP_TIMEOUT) as m:
             m.login(self.username, self._password)
             m.select(self.folder, readonly=True)
             status = m.response("UIDVALIDITY")[1]
@@ -91,6 +100,8 @@ class ImapMailbox:
             uids = [int(u) for u in (data[0] or b"").split() if int(u) > start][:limit]
             out: list[RawMessage] = []
             for uid in uids:
+                if clock() - started > IMAP_FETCH_BUDGET_SECONDS:   # stop between messages; the rest come next cycle
+                    break
                 typ, sz = m.uid("FETCH", str(uid), "(RFC822.SIZE)")
                 size = int(re.search(rb"RFC822\.SIZE (\d+)", sz[0] or b"0").group(1)) if typ == "OK" and sz and sz[0] else 0
                 if size > MAX_FETCH:   # headers only: the parser records it as too large to read

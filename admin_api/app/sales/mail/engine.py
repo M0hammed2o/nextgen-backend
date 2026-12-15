@@ -54,7 +54,7 @@ logger = logging.getLogger("nextgen.mia.mail")
 SAST = ZoneInfo("Africa/Johannesburg")
 FETCH_LIMIT = 50
 SEND_BATCH = 20
-LEASE = timedelta(minutes=10)
+from backend.app.marketing.mailer import LEASE  # noqa: E402  derived from SMTP timeouts; see mailer.py
 MAX_ATTEMPTS = 8
 RUN_BUDGET_SECONDS = 45
 _ENQUIRY_REF = re.compile(r"<enquiry-([0-9a-f-]{36})-(?:ack|notify)@", re.I)
