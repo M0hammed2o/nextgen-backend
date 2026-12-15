@@ -918,3 +918,27 @@ async def test_http_naive_datetime_is_rejected(db, clean):
     async with _client() as c:
         r = await c.post(f"{BASE}/leads/{lead.id}/simulate-call", headers=h, json={"simulated_at": "2026-12-01T10:00:00"})
         assert r.status_code == 422
+
+
+# ── Database security: same standard as the contact-form tables (0058d) ──────
+
+async def test_every_sales_table_has_rls_and_no_api_role_access(db):
+    import importlib.util
+    import pathlib
+    path = pathlib.Path(__file__).resolve().parents[2] / "shared" / "migrations" / "versions" / "0058d_sales_rls.py"
+    spec = importlib.util.spec_from_file_location("m0058d", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    actual = set((await db.execute(text(
+        "select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace "
+        "where n.nspname = 'public' and c.relkind = 'r' and c.relname like 'sales\\_%'"))).scalars())
+    assert actual == set(mod.TABLES), "a new sales_* table must be added to 0058d-style RLS hardening"
+    rows = (await db.execute(text(
+        "select relname, relrowsecurity from pg_class where relname = any(:t)"), {"t": list(actual)})).all()
+    assert all(on for _, on in rows)
+    roles = set((await db.execute(text("select rolname from pg_roles where rolname in ('anon','authenticated')"))).scalars())
+    for role in roles:
+        for t in actual:
+            granted = (await db.execute(text("select has_table_privilege(:r, :t, 'SELECT,INSERT,UPDATE,DELETE')"),
+                                        {"r": role, "t": f"public.{t}"})).scalar_one()
+            assert granted is False, (role, t)
