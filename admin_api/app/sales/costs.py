@@ -2,9 +2,12 @@
 Per-call cost estimation from measured usage (seconds, characters, tokens).
 
 Rates are vendor list prices researched 2026-11-24 (sources in
-docs/SALES_ASSISTANT_COSTS.md). Everything computed here is an ESTIMATE
-(cost_basis = "ESTIMATED"); a MEASURED cost can only come from a provider
-invoice/usage export, which does not exist yet. FX assumption: R17 = $1.
+docs/SALES_ASSISTANT_COSTS.md); Twilio ZA re-verified 2026-12-15 on twilio.com/en-us/voice/pricing/za:
+  from a Twilio-ZA number: SA landline $0.0362/min, SA mobile $0.0499/min (the rates the twilio_* profiles use);
+  from a NON-ZA caller ID:  SA landline $0.4725/min, SA mobile $0.3749/min (profile twilio_non_za_caller_id).
+(docs/MIA_VOICE_EVALUATION.md's earlier "7.5x too low" finding swapped these two rows; corrected 2026-12-15.)
+Everything computed here is an ESTIMATE (cost_basis = "ESTIMATED"); a MEASURED cost can only come from a provider
+invoice/usage export, which does not exist yet. FX: R17.61 = $1 (open.er-api.com, 2026-12-15) - refresh with the rates.
 
 Unit: micro-rand (R1 = 1,000,000) so sub-cent speech costs are not lost.
 """
@@ -13,7 +16,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-USD_TO_ZAR = 17.0
+USD_TO_ZAR = 17.61
 
 
 @dataclass(frozen=True)
@@ -64,6 +67,16 @@ PROFILES: dict[str, CostProfile] = {
         llm_usd_per_1m_input=0.10, llm_usd_per_1m_output=0.50,
         notes=("Local SIP rates are Likely (dated rate card). EXCLUDES the trunk fee (~R100/month), self-hosted AMD and "
                "the SIP-to-media bridge NextGen would host and operate: cheaper only once volume spreads those fixed costs."),
+    ),
+    "twilio_non_za_caller_id": CostProfile(
+        key="twilio_non_za_caller_id",
+        label="Twilio calling SA from a NON-ZA caller ID + Deepgram + Azure en-ZA + small LLM (what NOT to do)",
+        telephony_usd_per_min_mobile=0.3749, telephony_usd_per_min_landline=0.4725,
+        telephony_billing_increment_s=60, setup_usd_per_call=0.0075,
+        stt_usd_per_min=0.0048, tts_usd_per_1m_chars=15.0,
+        llm_usd_per_1m_input=0.10, llm_usd_per_1m_output=0.50,
+        recording_usd_per_min=0.0025, media_stream_usd_per_min=0.0044,
+        notes="Verified 2026-12-15: about 7.5x the ZA-number mobile rate. Always call SA numbers from a Twilio-ZA number.",
     ),
     "twilio_bundled_voice_agent": CostProfile(
         key="twilio_bundled_voice_agent",

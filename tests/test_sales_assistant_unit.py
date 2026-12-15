@@ -401,10 +401,10 @@ def test_cost_estimate_matches_hand_calculation():
     stt_usd = 125 / 60 * 0.0048
     tts_usd = 2000 / 1e6 * 15
     llm_usd = 9000 / 1e6 * 0.10 + 600 / 1e6 * 0.50
-    total_cents = (tel_usd + stt_usd + tts_usd + llm_usd) * 17 * 100
+    total_cents = (tel_usd + stt_usd + tts_usd + llm_usd) * 17.61 * 100     # FX verified 2026-12-15
     assert c.billable_seconds == 180
     assert abs(c.total_cents - total_cents) <= 1
-    assert c.telephony_micro == round(tel_usd * 17e6)
+    assert c.telephony_micro == round(tel_usd * 17.61e6)
 
 
 def test_per_second_sip_profile_bills_exact_seconds_and_unanswered_calls_cost_only_setup():
@@ -415,13 +415,21 @@ def test_per_second_sip_profile_bills_exact_seconds_and_unanswered_calls_cost_on
     vm = costs.estimate(costs.CallUsage(connected_seconds=15, answered=True), "twilio_deepgram_azure_mini")
     assert vm.billable_seconds == 60                                   # a machine-answered call bills a minute
     b = costs.estimate(costs.CallUsage(connected_seconds=90, answered=True), "twilio_bundled_voice_agent")
-    assert b.stt_micro == round(90 / 60 * 0.08 * 17e6)                 # bundled AI billed per second
+    assert b.stt_micro == round(90 / 60 * 0.08 * 17.61e6)              # bundled AI billed per second
 
 
 def test_landline_is_cheaper_than_mobile():
     m = costs.estimate(costs.CallUsage(connected_seconds=120, answered=True, is_mobile=True), "twilio_deepgram_azure_mini")
     l = costs.estimate(costs.CallUsage(connected_seconds=120, answered=True, is_mobile=False), "twilio_deepgram_azure_mini")
     assert l.telephony_micro < m.telephony_micro
+
+
+def test_calling_sa_from_a_non_za_caller_id_costs_far_more():
+    # Twilio ZA price page, verified 2026-12-15: mobile from Twilio-ZA $0.0499/min vs from elsewhere $0.3749/min.
+    u = costs.CallUsage(connected_seconds=300, answered=True, is_mobile=True)
+    za, foreign = costs.estimate(u, "twilio_deepgram_azure_mini"), costs.estimate(u, "twilio_non_za_caller_id")
+    assert za.telephony_micro == round((5 * 0.0499 + 0.0075 + 5 * 0.0044) * 17.61e6)
+    assert foreign.telephony_micro == round((5 * 0.3749 + 0.0075 + 5 * 0.0044) * 17.61e6)
 
 
 # Regression (found by the browser E2E, 2026-11-24): the question sentence decides the answer,
