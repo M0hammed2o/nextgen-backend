@@ -220,3 +220,136 @@ async def test_dashboard_api_is_super_admin_only_and_works_in_simulation(db, cle
         assert any(e["action"] == "sales.read.research_company" for e in audit)
         r = await c.post(f"{base}/campaigns", headers=h, json={"name": "Props", "sector": "PROPERTY_MANAGEMENT"})
         assert r.status_code == 409
+
+
+# ── automated discovery (OpenStreetMap) - no network: Overpass and websites are faked ──
+
+class _FakeOsm(research.OsmDiscoverySource):
+    """Overpass answered by an httpx MockTransport; websites answered in-process."""
+    def __init__(self, elements, pages):
+        import httpx
+        self.queries = []
+
+        def handler(req):
+            self.queries.append(req.content.decode())
+            return httpx.Response(200, json={"elements": elements})
+        super().__init__(overpass_url="https://overpass.owner.example.test/api/interpreter", transport=httpx.MockTransport(handler))
+        self.pages, self.fetched = pages, []
+
+    async def fetch(self, url):
+        self.fetched.append(url)
+        raw = self.pages.get(url)
+        page = research.Page(url, 404, error="missing") if raw is None else research.extract(url, 200, raw)
+        page.requests = 2                     # like PublicWebsiteSource: robots.txt + the page
+        return page
+
+
+def _el(i, name, site, **tags):
+    return {"type": "node", "id": i, "tags": {"name": name, "website": site, "leisure": "fitness_centre", **tags}}
+
+
+async def test_discovery_finds_verifies_on_the_own_website_and_cites_osm(db, clean):
+    await controls.update(db, {"research_enabled": True, "research_sectors": ["GYMS_PRIVATE_ESTABLISHMENTS"]}, None)
+    src = _FakeOsm(
+        [_el(1, "Berea Strength Gym", "bereastrength.example.org"),
+         _el(2, "Umhlanga Fit Club", "https://umhlangafit.example.org", **{"addr:city": "Umhlanga"}),
+         _el(3, "No Site Gym", ""),                                                # no website: never a candidate
+         _el(4, "Mismatch Gym", "https://other.example.org")],                     # site does not name it: rejected
+        {"https://bereastrength.example.org": "<title>Berea Strength Gym</title><p>Gym, fitness, membership. info@bereastrength.example.org</p>",
+         "https://umhlangafit.example.org": "<title>Umhlanga Fit Club</title><p>Fitness and gym classes.</p>",
+         "https://other.example.org": "<title>Something else entirely</title>"})
+    r = await research.run(db, ST, NOW, source=src)
+    await db.commit()
+    assert r.provider == "OSM_DISCOVERY" and r.status == "COMPLETED"
+    assert "No Site" not in " ".join(src.fetched) and len(src.fetched) == 3
+    from urllib.parse import parse_qs
+    q0 = parse_qs(src.queries[0])["data"][0]
+    assert '"leisure"~"^fitness_centre$"' in q0 and "(-29.95,30.9,-29.78,31.07)" in q0        # Durban first
+    cos = {c.name: c for c in (await db.execute(select(MiaResearchCompany))).scalars().all()}
+    assert set(cos) == {"Berea Strength Gym", "Umhlanga Fit Club"}       # a listing its own site does not confirm is not a fact
+    assert r.rejected == 1 and r.created == 2
+    berea = cos["Berea Strength Gym"]
+    assert berea.city == "Durban" and cos["Umhlanga Fit Club"].city == "Umhlanga" and not berea.is_synthetic
+    assert berea.outreach_eligibility == "NO_CONSENT"
+    srcs = (await db.execute(select(MiaResearchSource).where(MiaResearchSource.company_id == berea.id))).scalars().all()
+    kinds = {s.source_type: s for s in srcs}
+    assert set(kinds) == {"WEBSITE", "DIRECTORY"} and kinds["WEBSITE"].verified and not kinds["DIRECTORY"].verified
+    assert kinds["DIRECTORY"].url == "https://www.openstreetmap.org/node/1" and "OpenStreetMap contributors" in kinds["DIRECTORY"].excerpt
+    # the directory query and every website fetch count against the research budget
+    assert r.requests_used == len(src.queries) + 2 * len(src.fetched)
+
+
+async def test_discovery_skips_known_businesses_before_fetching_and_respects_the_budget(db, clean):
+    await controls.update(db, {"research_enabled": True, "research_sectors": ["GYMS_PRIVATE_ESTABLISHMENTS"]}, None)
+    els = [_el(1, "Berea Strength Gym", "https://bereastrength.example.org")]
+    pages = {"https://bereastrength.example.org": "<title>Berea Strength Gym</title><p>gym</p>"}
+    await research.run(db, ST, NOW, source=_FakeOsm(els, pages))
+    await db.commit()
+    again = _FakeOsm(els, pages)
+    r = await research.run(db, ST, NOW, source=again)
+    assert again.fetched == [] and r.created == 0 and r.duplicates >= 1      # known: no website request spent on it
+    await controls.update(db, {"research_per_run": 1}, None)
+    tight = _FakeOsm([_el(9, "New Gym", "https://newgym.example.org")], {"https://newgym.example.org": "<title>New Gym</title>"})
+    r = await research.run(db, ST, NOW, source=tight)
+    assert r.requests_used <= 1 and tight.fetched == [] and r.status == "BUDGET_EXHAUSTED"
+
+
+def test_overpass_query_targets_the_owner_towns_then_the_province():
+    towns = [a[0] for a in research.TARGET_AREAS["KZN"]]
+    assert towns == ["Durban", "Westville", "Pinetown", "Umhlanga", "Pietermaritzburg"]
+    q_town = research.overpass_query("CONSTRUCTION", "KZN", research.TARGET_AREAS["KZN"][0][1], 12)
+    q_prov = research.overpass_query("CONSTRUCTION", "GAUTENG", None, 12)
+    assert "(-29.95,30.9,-29.78,31.07)" in q_town and "area[" not in q_town
+    assert 'area["ISO3166-2"="ZA-GP"]' in q_prov and '["name"]["website"]' in q_prov and "out tags 12;" in q_prov
+    assert set(research.OSM_TAGS) == set(research.SECTORS)
+
+
+def test_discovery_needs_both_flags():
+    off = types.SimpleNamespace(MIA_RESEARCH_LIVE=False, MIA_RESEARCH_DISCOVERY=True)
+    url_only = types.SimpleNamespace(MIA_RESEARCH_LIVE=True, MIA_RESEARCH_DISCOVERY=False)
+    both = types.SimpleNamespace(MIA_RESEARCH_LIVE=True, MIA_RESEARCH_DISCOVERY=True)
+    assert research.get_source(off).name == "SIMULATED"
+    assert research.get_source(url_only).name == "PUBLIC_WEBSITE"
+    assert research.get_source(both).name == "OSM_DISCOVERY"
+
+
+def test_public_fossgis_overpass_is_refused_because_its_policy_excludes_commercial_use():
+    with pytest.raises(research.ResearchError) as e:
+        research.OsmDiscoverySource(overpass_url="https://overpass-api.de/api/interpreter")
+    assert e.value.args and "commercial" in str(e.value)
+
+
+async def test_local_extract_discovery_needs_no_network_and_filters_by_town_sector_and_website(db, clean, tmp_path):
+    import json
+    els = [{"type": "node", "id": 11, "lat": -29.85, "lon": 31.00, "tags": {"name": "Durban Gym", "website": "https://dgym.example.org", "leisure": "fitness_centre"}},
+           {"type": "node", "id": 12, "lat": -29.60, "lon": 30.38, "tags": {"name": "PMB Gym", "website": "https://pmbgym.example.org", "leisure": "fitness_centre"}},
+           {"type": "node", "id": 13, "lat": -29.85, "lon": 31.00, "tags": {"name": "Durban Cafe", "website": "https://cafe.example.org", "amenity": "cafe"}},
+           {"type": "node", "id": 14, "lat": -26.2, "lon": 28.0, "tags": {"name": "Joburg Gym", "website": "https://jgym.example.org", "leisure": "fitness_centre"}}]
+    path = tmp_path / "x.json"
+    path.write_text(json.dumps({"elements": els}))
+    src = research.OsmDiscoverySource(extract_path=str(path))
+    first, used = await src.discover("GYMS_PRIVATE_ESTABLISHMENTS", "KZN", 3, area_index=0)
+    assert used == 0 and [(c.name, c.city) for c in first] == [("Durban Gym", "Durban")]
+    pmb, _ = await src.discover("GYMS_PRIVATE_ESTABLISHMENTS", "KZN", 3, area_index=4)
+    assert [(c.name, c.city) for c in pmb] == [("PMB Gym", "Pietermaritzburg")]
+    gp, _ = await src.discover("GYMS_PRIVATE_ESTABLISHMENTS", "GAUTENG", 3)
+    assert [c.name for c in gp] == ["Joburg Gym"] and gp[0].listing_url == "https://www.openstreetmap.org/node/14"
+
+
+def test_extract_converter_keeps_named_sector_businesses_with_a_website():
+    import importlib.util, json, pathlib
+    spec = importlib.util.spec_from_file_location("mox", pathlib.Path("scripts/mia_osm_extract.py"))
+    mox = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mox)
+    feats = [{"type": "Feature", "id": "n5", "geometry": {"type": "Point", "coordinates": [31.0, -29.85]},
+              "properties": {"name": "A Gym", "website": "a.example.org", "leisure": "fitness_centre", "phone": "+27 31 000 0000"}},
+             {"type": "Feature", "id": "w6", "geometry": {"type": "Polygon", "coordinates": [[[30.0, -29.0], [30.2, -29.0], [30.2, -29.2], [30.0, -29.2]]]},
+              "properties": {"name": "B Builders", "contact:website": "https://b.example.org", "craft": "builder"}},
+             {"type": "Feature", "id": "n7", "geometry": {"type": "Point", "coordinates": [31.0, -29.85]},
+              "properties": {"name": "No Site Gym", "leisure": "fitness_centre"}},
+             {"type": "Feature", "id": "n8", "geometry": {"type": "Point", "coordinates": [31.0, -29.85]},
+              "properties": {"name": "A School", "website": "s.example.org", "amenity": "school"}}]
+    out = mox.convert("\x1e" + json.dumps(f) for f in feats)
+    assert [(e["type"], e["id"], e["tags"]["name"]) for e in out] == [("node", 5, "A Gym"), ("way", 6, "B Builders")]
+    assert "phone" not in out[0]["tags"]          # only what discovery needs is kept
+    assert out[1]["lat"] == pytest.approx(-29.1, abs=0.06)

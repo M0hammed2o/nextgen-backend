@@ -11,8 +11,10 @@ Rules:
     (MIA_RESEARCH_LIVE): fetches only URLs the owner submits or that are already on record - no search API, no
     scraping of directories, no purchased lists. robots.txt honoured; http(s) only; private/loopback/link-local
     addresses refused (SSRF); 10 s timeout; 500 KB cap; 3 redirects.
-    Automated DISCOVERY (finding new businesses without a URL) needs an authorised integration such as a places or
-    company-registry API - a paid service the owner has not approved, so it is not built.
+    OsmDiscoverySource (MIA_RESEARCH_LIVE + MIA_RESEARCH_DISCOVERY): automated discovery in OpenStreetMap data (ODbL)
+    from a local Geofabrik-derived extract (default, no network) or an owner-provided Overpass server - never the
+    public FOSSGIS servers, whose policy excludes commercial use. A listing is only a lead: the
+    company is recorded only after its own website is fetched and names it. Target towns first, then the province.
   * Budget: every fetch counts as a request against mia_controls.research_monthly_requests / research_per_run.
 """
 from __future__ import annotations
@@ -88,6 +90,7 @@ class Candidate:
     sector: str
     region: str
     city: str | None
+    listing_url: str | None = None      # where the business was discovered (directory listing), if not the site itself
 
 
 # ── extraction (pure) ───────────────────────────────────────────────────────
@@ -244,8 +247,149 @@ class PublicWebsiteSource:
             return Page(url, None, requests=2, error=type(exc).__name__)
 
 
+# ── automated discovery: OpenStreetMap data (ODbL: commercial use permitted with attribution) ─
+# Terms checked 2026-12-15 (docs/MIA_DISCOVERY_SOURCES.md):
+#  * The public FOSSGIS Overpass servers (overpass-api.de) allow only "non-substantial use" - "usage in commercial apps
+#    ... is against the usage policy in pretty much all cases" (wiki.openstreetmap.org/wiki/Overpass_API). A daily
+#    commercial job is therefore NOT allowed there, and those hosts are refused below.
+#  * Compliant routes: (1) DEFAULT - a local extract filtered from Geofabrik's free South Africa download
+#    (scripts/mia_osm_extract.py), read with no network call; (2) an Overpass server the owner runs or pays for
+#    (MIA_OVERPASS_URL). Neither is a purchase made by this code.
+# OSM gives a business's name, type and (if mapped) website. It is a LEAD to research, never a fact on its own:
+# a company is recorded only after its own website is fetched (robots.txt honoured) and names the business.
+OSM_ATTRIBUTION = "Business listing (c) OpenStreetMap contributors, ODbL 1.0"
+OVERPASS_TIMEOUT = 25
+FORBIDDEN_OVERPASS_HOSTS = {"overpass-api.de", "lz4.overpass-api.de", "z.overpass-api.de", "dev.overpass-api.de"}
+
+# Owner's initial target areas (bbox: south, west, north, east), searched before the province as a whole.
+TARGET_AREAS: dict[str, list[tuple[str, tuple[float, float, float, float]]]] = {
+    "KZN": [("Durban", (-29.95, 30.90, -29.78, 31.07)), ("Westville", (-29.86, 30.89, -29.81, 30.95)),
+            ("Pinetown", (-29.84, 30.82, -29.79, 30.89)), ("Umhlanga", (-29.75, 31.03, -29.69, 31.11)),
+            ("Pietermaritzburg", (-29.66, 30.33, -29.55, 30.43))],
+}
+PROVINCE_ISO = {"KZN": "ZA-KZN", "GAUTENG": "ZA-GP", "WESTERN_CAPE": "ZA-WC", "EASTERN_CAPE": "ZA-EC", "FREE_STATE": "ZA-FS",
+                "LIMPOPO": "ZA-LP", "MPUMALANGA": "ZA-MP", "NORTH_WEST": "ZA-NW", "NORTHERN_CAPE": "ZA-NC"}
+# APPROXIMATE province boxes for the local extract (provinces are not rectangles; boxes overlap at borders). Only used to
+# pick candidates - region is a research label, and the website check decides what is recorded.
+PROVINCE_BBOX = {"KZN": (-31.1, 28.8, -26.8, 32.9), "GAUTENG": (-26.95, 27.1, -25.1, 29.1),
+                 "WESTERN_CAPE": (-34.9, 17.7, -30.4, 24.3), "EASTERN_CAPE": (-34.3, 22.7, -30.0, 30.2),
+                 "FREE_STATE": (-30.7, 24.3, -26.6, 29.8), "LIMPOPO": (-25.4, 26.4, -22.1, 31.9),
+                 "MPUMALANGA": (-27.5, 28.1, -24.0, 32.1), "NORTH_WEST": (-28.0, 22.6, -24.6, 28.3),
+                 "NORTHERN_CAPE": (-32.9, 16.4, -24.7, 25.6)}
+# OSM tags per sector (key, regex of values). Kept narrow: a wrong match costs one budgeted fetch and is then rejected.
+OSM_TAGS: dict[str, list[tuple[str, str]]] = {
+    "CONSTRUCTION": [("craft", "^(builder|roofer|scaffolder)$"), ("office", "^(construction_company|engineer)$")],
+    "AI_CAMERAS_SECURITY": [("office", "^security$"), ("shop", "^security$")],
+    "PROPERTY_MANAGEMENT": [("office", "^(estate_agent|property_management)$")],
+    "INVENTORY": [("shop", "^(wholesale|hardware|trade|doityourself)$"), ("industrial", "^(warehouse|distributor)$")],
+    "RESTAURANT_RETAIL_POS": [("amenity", "^(restaurant|cafe|fast_food)$")],
+    "FLEET_GOVERNANCE": [("office", "^(logistics|courier|moving_company)$")],
+    "GYMS_PRIVATE_ESTABLISHMENTS": [("leisure", "^fitness_centre$"), ("sport", "^fitness$")],
+    "CUSTOM_SOFTWARE_AI": [("office", "^(company|consulting|accountant|insurance)$")],
+}
+_SITE_KEYS = ("website", "contact:website", "url")
+
+
+def sector_of(tags: dict) -> str | None:
+    for sector, rules in OSM_TAGS.items():
+        if any(tags.get(k) and re.match(rx, tags[k]) for k, rx in rules):
+            return sector
+    return None
+
+
+def _in_box(el: dict, box: tuple[float, float, float, float]) -> bool:
+    lat, lon = el.get("lat"), el.get("lon")
+    return lat is not None and lon is not None and box[0] <= lat <= box[2] and box[1] <= lon <= box[3]
+
+
+def overpass_query(sector: str, region: str, area: tuple[float, float, float, float] | None, limit: int) -> str:
+    """Only elements with a name AND a website: without a site there is nothing to verify, so nothing to record."""
+    scope = "({},{},{},{})".format(*area) if area else "(area.a)"
+    head = "" if area else f'area["ISO3166-2"="{PROVINCE_ISO[region]}"]->.a;\n'
+    parts = []
+    for k, rx in OSM_TAGS[sector]:
+        for site in _SITE_KEYS:
+            parts.append(f'nwr["{k}"~"{rx}"]["name"]["{site}"]{scope};')
+    return f"[out:json][timeout:{OVERPASS_TIMEOUT}];\n{head}(\n" + "\n".join(parts) + f"\n);\nout tags {max(1, limit)};"
+
+
+def candidates_from_overpass(payload: dict, sector: str, region: str, default_city: str | None) -> list[Candidate]:
+    out, seen = [], set()
+    for el in payload.get("elements") or []:
+        t = el.get("tags") or {}
+        name = (t.get("name") or "").strip()
+        site = next((t[k].strip() for k in _SITE_KEYS if t.get(k)), "")
+        if not name or not site:
+            continue
+        if not site.startswith(("http://", "https://")):
+            site = "https://" + site
+        if urlparse(site).scheme not in ("http", "https") or not urlparse(site).hostname:
+            continue
+        key = (domain_of(site), name.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        c = Candidate(name[:255], site[:512], sector, region, (t.get("addr:city") or default_city or None))
+        c.listing_url = f"https://www.openstreetmap.org/{el.get('type', 'node')}/{el.get('id')}"
+        out.append(c)
+    return out
+
+
+class OsmDiscoverySource(PublicWebsiteSource):
+    """Discovers candidates in OpenStreetMap data, then verifies each on the business's own website (inherited fetch).
+    Backends: `extract_path` (local filtered extract; no network; default) or `overpass_url` (owner-provided server)."""
+    name = "OSM_DISCOVERY"
+    simulated = False
+
+    def __init__(self, *, extract_path: str | None = None, overpass_url: str | None = None, transport=None):
+        if overpass_url and (urlparse(overpass_url).hostname or "").lower() in FORBIDDEN_OVERPASS_HOSTS:
+            raise ResearchError("OVERPASS_NOT_PERMITTED",
+                                "The public FOSSGIS Overpass servers do not permit commercial use: use the local extract "
+                                "or an Overpass server you run or pay for")
+        self.extract_path, self.overpass_url, self._transport = extract_path, overpass_url, transport
+        self._elements: list[dict] | None = None
+
+    def _extract(self) -> list[dict]:
+        if self._elements is None:
+            import json
+            with open(self.extract_path, encoding="utf-8") as f:
+                data = json.load(f)
+            self._elements = list(data.get("elements") or [])
+        return self._elements
+
+    async def discover(self, sector: str, region: str, n: int, *, area_index: int = 0) -> tuple[list[Candidate], int]:
+        """(candidates, network requests used)."""
+        areas = TARGET_AREAS.get(region, [])
+        area = areas[area_index] if area_index < len(areas) else None
+        city = area[0] if area else None
+        if self.extract_path:
+            box = area[1] if area else PROVINCE_BBOX[region]
+            import asyncio
+            els = await asyncio.to_thread(self._extract)
+            hits = [e for e in els if sector_of(e.get("tags") or {}) == sector and _in_box(e, box)]
+            return candidates_from_overpass({"elements": hits[: n * 4]}, sector, region, city), 0
+        if not self.overpass_url:
+            return [], 0
+        import httpx
+        q = overpass_query(sector, region, area[1] if area else None, n * 4)
+        try:
+            async with httpx.AsyncClient(timeout=OVERPASS_TIMEOUT + 5, headers={"User-Agent": USER_AGENT},
+                                         transport=self._transport) as client:
+                r = await client.post(self.overpass_url, data={"data": q})
+                if r.status_code != 200 or len(r.content) > 5 * MAX_BYTES:
+                    return [], 1
+                return candidates_from_overpass(r.json(), sector, region, city), 1
+        except Exception:
+            return [], 1
+
+
 def get_source(settings):
-    return PublicWebsiteSource() if getattr(settings, "MIA_RESEARCH_LIVE", False) else SimulatedSource()
+    if not getattr(settings, "MIA_RESEARCH_LIVE", False):
+        return SimulatedSource()
+    if not getattr(settings, "MIA_RESEARCH_DISCOVERY", False):
+        return PublicWebsiteSource()
+    return OsmDiscoverySource(extract_path=getattr(settings, "MIA_OSM_EXTRACT_PATH", "") or None,
+                              overpass_url=getattr(settings, "MIA_OVERPASS_URL", "") or None)
 
 
 # ── persistence ─────────────────────────────────────────────────────────────
@@ -276,6 +420,8 @@ async def record(db: AsyncSession, cand: Candidate, page: Page, *, run: MiaResea
     if page.error or not page.status or page.status >= 400:
         return "rejected", None
     verified = name_appears(cand.name, page)
+    if cand.listing_url and not verified:
+        return "rejected", None          # a directory listing is only a lead: its own website must confirm it
     sig = signals_for(cand.sector, page)
     co = MiaResearchCompany(
         id=uuid.uuid4(), name=cand.name[:255], name_key=identity.business_name_key(cand.name), domain=domain, website=page.url[:512],
@@ -294,6 +440,10 @@ async def record(db: AsyncSession, cand: Candidate, page: Page, *, run: MiaResea
     db.add(src)
     await db.flush()
     co.observed_signals = [{"signal": s, "source_id": str(src.id)} for s in sig]
+    if cand.listing_url:
+        db.add(MiaResearchSource(company_id=co.id, url=cand.listing_url[:1024], source_type="DIRECTORY", fetched_at=now,
+                                 http_status=200, content_hash=hashlib.sha256(cand.listing_url.encode()).hexdigest(),
+                                 verified=False, excerpt=f"{OSM_ATTRIBUTION}. Listed as {cand.name}"[:1000]))
     suppressed = False
     for e in page.emails:
         local = e.split("@")[0]
@@ -310,6 +460,29 @@ async def record(db: AsyncSession, cand: Candidate, page: Page, *, run: MiaResea
     if suppressed:
         co.outreach_eligibility, co.eligibility_note = "SUPPRESSED", "An address on this company's site is on the do-not-contact list."
     return "created", co
+
+
+async def _discover_new(db: AsyncSession, source, sector: str, region: str, r: MiaResearchRun, *, per_pair: int,
+                        budget: int) -> tuple[list[Candidate], int]:
+    """Query the target areas in order (towns first, then the province) until `per_pair` candidates not yet on record are
+    found. Each directory query is one budgeted request; known businesses are dropped BEFORE any website fetch."""
+    fresh: list[Candidate] = []
+    spent = 0
+    for i in range(len(TARGET_AREAS.get(region, [])) + 1):
+        if len(fresh) >= per_pair or spent >= budget:
+            break
+        found, used = await source.discover(sector, region, per_pair, area_index=i)
+        spent += used
+        for c in found:
+            if len(fresh) >= per_pair:
+                break
+            if any(f.url == c.url for f in fresh):
+                continue
+            if await _existing(db, c.name, domain_of(c.url), c.city) is not None:
+                r.duplicates += 1
+                continue
+            fresh.append(c)
+    return fresh, spent
 
 
 async def run(db: AsyncSession, settings, now: datetime, *, trigger: str = "SCHEDULED", source=None,
@@ -332,9 +505,17 @@ async def run(db: AsyncSession, settings, now: datetime, *, trigger: str = "SCHE
         for reg in regions:
             if sec not in SECTORS or reg not in REGIONS:
                 continue
-            have = (await db.execute(select(func.count(MiaResearchCompany.id)).where(
-                MiaResearchCompany.sector == sec, MiaResearchCompany.region == reg))).scalar_one()
-            for cand in source.candidates(sec, reg, 3, offset=int(have)):
+            if left <= 0:
+                break
+            if hasattr(source, "discover"):
+                cands, used = await _discover_new(db, source, sec, reg, r, per_pair=3, budget=left)
+                left -= used
+                r.requests_used += used
+            else:
+                have = (await db.execute(select(func.count(MiaResearchCompany.id)).where(
+                    MiaResearchCompany.sector == sec, MiaResearchCompany.region == reg))).scalar_one()
+                cands = source.candidates(sec, reg, 3, offset=int(have))
+            for cand in cands:
                 if left <= 0:
                     break
                 page = await source.fetch(cand.url)

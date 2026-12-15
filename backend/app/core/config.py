@@ -178,6 +178,13 @@ class Settings(BaseSettings):
     # Lead research (admin_api/app/sales/research). Simulated source unless MIA_RESEARCH_LIVE: then only URLs the
     # owner submits are fetched (robots.txt honoured, size/time bounded); no search API, no purchased lists.
     MIA_RESEARCH_LIVE: bool = False
+    # Automated discovery (needs MIA_RESEARCH_LIVE too): candidates from OpenStreetMap data (ODbL), each verified on its
+    # own website. Data from MIA_OSM_EXTRACT_PATH (built by scripts/mia_osm_extract.py from Geofabrik's free download)
+    # or MIA_OVERPASS_URL (a server the owner runs or pays for; the public FOSSGIS servers are refused - their policy
+    # excludes commercial use). Off until the owner approves; see docs/MIA_DISCOVERY_SOURCES.md.
+    MIA_RESEARCH_DISCOVERY: bool = False
+    MIA_OSM_EXTRACT_PATH: str = ""
+    MIA_OVERPASS_URL: str = ""
     # Mia's model provider: "none" (rules only, default), "openai" (reuses OPENAI_API_KEY), "local" (an
     # OpenAI-compatible endpoint such as Ollama on the owner's Mac Mini; optional, never required - any failure
     # falls back to rules). Budget and rate limit live in mia_controls (dashboard).

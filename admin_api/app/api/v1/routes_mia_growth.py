@@ -176,7 +176,8 @@ async def list_runs(limit: int = Query(30, ge=1, le=200), db: AsyncSession = Dep
                       "found": r.found, "created": r.created, "duplicates": r.duplicates, "rejected": r.rejected,
                       "errors": r.errors, "note": r.note} for r in rows],
             "budget": {"monthly_requests": ctl.research_monthly_requests, "used_this_month": used, "per_run": ctl.research_per_run},
-            "live": bool(get_settings().MIA_RESEARCH_LIVE)}
+            "live": bool(get_settings().MIA_RESEARCH_LIVE),
+            "discovery": bool(get_settings().MIA_RESEARCH_LIVE and get_settings().MIA_RESEARCH_DISCOVERY)}
 
 
 @router.post("/research/run")
