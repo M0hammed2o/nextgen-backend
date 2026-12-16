@@ -282,3 +282,20 @@ An independent read-only reviewer found 0 Critical/High, 3 Medium and 6 Low issu
 **Not verified:**
 - No real backend round trip from the browser.
 - A successful live authorisation (the flags are off by design).
+
+
+## 2026-12-16: final integration and controlled release
+
+See `docs/MIA_RELEASE_REPORT_2026-12-16.md` (the single release report).
+
+| Commit | What |
+|---|---|
+| `8f265ce` | BUG-0299 L1, L2, L6 fixed |
+| `0ff150f` | `MIA_PILOT_RECIPIENTS` guard; KZN extract workflow |
+| `3a4ada0` | Pilot and configuration guide |
+| `f3aa25a` | Migration compatibility |
+| `c9633c6` | Send-queue stall found by the real-backend E2E |
+
+Admin: `5662bc0`.
+
+Tests: backend 4320/0/22; integration 496/0/1; admin vitest 224/224; real-backend browser 13/13; mocked browser 18/18.
