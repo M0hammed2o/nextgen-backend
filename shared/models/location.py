@@ -39,6 +39,9 @@ class BusinessLocation(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     prep_minutes: Mapped[int | None] = mapped_column(
         Integer, nullable=True, comment="NULL = follow businesses.online_ordering_prep_minutes")
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # Migration 0058c. Stored only: the printing module reads printer_profile.
+    printer_profile: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    qr_asset_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
 
 class BusinessDomain(Base, UUIDPrimaryKeyMixin, TimestampMixin):

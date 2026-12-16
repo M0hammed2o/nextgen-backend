@@ -480,6 +480,11 @@ class Business(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # require_pos_enabled, the single shared dependency for this gate).
     # Platform-admin-writable, business-plane READ-ONLY (same pattern as
     # every other Commercial V1 entitlement flag above).
+    # Migration 0058c: the till's "Add Custom Item" button. Default OFF so
+    # existing tenants are unchanged (DECISION-0067).
+    pos_custom_items_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False, server_default="false",
+    )
     pos_enabled: Mapped[bool] = mapped_column(
         Boolean, default=True, nullable=False, server_default="true",
         comment="Master switch for the POS/till module. When false, every "

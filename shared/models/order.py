@@ -248,6 +248,11 @@ class Order(Base, UUIDPrimaryKeyMixin, TimestampMixin):
                  "cash. NULL means nothing has been refunded, or the "
                  "refund involved no cash at all."
     )
+    # Migration 0058c: the till session (drawer) a cash refund/void was paid
+    # out of. NULL for every refund before 0058c and for non-cash refunds.
+    refund_till_session_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True,
+    )
 
     # ── Relationships ────────────────────────────────────────────────────
     items = relationship("OrderItem", back_populates="order", lazy="selectin")
@@ -333,6 +338,18 @@ class OrderItem(Base, UUIDPrimaryKeyMixin):
     # server-side via backend/app/pos/pricing.py::resolve_pos_items.
     is_ad_hoc_price: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false",
+    )
+    # Migration 0058c: a till "Add Custom Item" line — transaction-only, no
+    # catalogue product (menu_item_id NULL), staff-entered price validated
+    # server-side, never deducts stock. Always also is_ad_hoc_price=True.
+    # Printing reads: name_snapshot, custom_description,
+    # special_instructions (prep instructions), quantity, unit_price_cents.
+    is_custom: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false",
+    )
+    custom_description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    custom_created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True,
     )
 
     # ── Relationships ────────────────────────────────────────────────────

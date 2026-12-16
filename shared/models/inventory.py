@@ -205,6 +205,12 @@ class StockMovement(Base, UUIDPrimaryKeyMixin):
         comment="Signed canonical milli-units. Negative = stock leaves.",
     )
     movement_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    # Migration 0058c: which location's stock moved. NULL = the business's
+    # default location (lowest sort_order) - all pre-0058c rows.
+    location_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("business_locations.id", ondelete="SET NULL"),
+        nullable=True,
+    )
 
     source_type: Mapped[str | None] = mapped_column(String(24), nullable=True)
     source_id: Mapped[uuid.UUID | None] = mapped_column(

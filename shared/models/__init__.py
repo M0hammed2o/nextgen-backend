@@ -35,7 +35,7 @@ from shared.models.push_subscription import PushSubscription
 from shared.models.recipe import Recipe, RecipeItem
 from shared.models.specials import Special
 from shared.models.stocktake import StocktakeLine, StocktakeSession
-from shared.models.till import TillSession
+from shared.models.till import TillCashMovement, TillSession
 from shared.models.usage_alert import UsageAlert
 from shared.models.user import AdminRefreshToken, BusinessUser, RefreshToken
 from shared.models.wastage import WastageEntry
@@ -93,6 +93,7 @@ __all__ = [
     "StocktakeLine",
     "StocktakeSession",
     "Supplier",
+    "TillCashMovement",
     "TillSession",
     "UsageAlert",
     "WastageEntry",
