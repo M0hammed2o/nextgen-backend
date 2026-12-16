@@ -497,7 +497,7 @@ async def test_pos_settings_reflects_business_config():
         # real Business model defaults so this fake matches the schema.
         vat_registered=True, vat_number="4123456789", vat_rate_basis_points=1500,
         vat_inclusive_pricing=True, receipt_paper_width_mm=58,
-        receipt_auto_print=True, receipt_copies=2, print_kitchen_receipt=True,
+        receipt_auto_print=True, receipt_copies=2, print_kitchen_receipt=True, kitchen_ticket_mode="PER_UNIT",
         receipt_config_json=None, inventory_enabled=True,
         # Opposite of the response model's own default, so the assertion
         # below proves the route reads the business row rather than
@@ -533,6 +533,7 @@ async def test_pos_settings_reflects_business_config():
     assert settings.receipt_paper_width_mm == 58
     assert settings.receipt_copies == 2
     assert settings.print_kitchen_receipt is True
+    assert settings.kitchen_ticket_mode == "PER_UNIT"
     assert settings.inventory_enabled is True
     assert settings.digital_receipts_enabled is True
     assert settings.loyalty_enabled is True
@@ -557,7 +558,7 @@ async def test_pos_settings_stocktake_tab_needs_the_inventory_module():
         pos_table_number_required=False, delivery_fee_cents=0, max_staff_discount_cents=0,
         vat_registered=False, vat_number=None, vat_rate_basis_points=0,
         vat_inclusive_pricing=True, receipt_paper_width_mm=80,
-        receipt_auto_print=True, receipt_copies=1, print_kitchen_receipt=False,
+        receipt_auto_print=True, receipt_copies=1, print_kitchen_receipt=False, kitchen_ticket_mode=None,
         receipt_config_json=None,
         # Tab switched on, module switched off.
         inventory_enabled=False,
@@ -597,7 +598,7 @@ def _pos_settings_business(loyalty_enabled: bool):
         pos_table_number_required=False, delivery_fee_cents=0, max_staff_discount_cents=0,
         vat_registered=False, vat_number=None, vat_rate_basis_points=0,
         vat_inclusive_pricing=True, receipt_paper_width_mm=80,
-        receipt_auto_print=True, receipt_copies=1, print_kitchen_receipt=False,
+        receipt_auto_print=True, receipt_copies=1, print_kitchen_receipt=False, kitchen_ticket_mode=None,
         receipt_config_json=None, inventory_enabled=False,
         digital_receipts_enabled=False,
         loyalty_enabled=loyalty_enabled,

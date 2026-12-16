@@ -112,7 +112,7 @@ def make_business(**overrides):
         receipt_paper_width_mm=80,
         receipt_auto_print=True,
         receipt_copies=1,
-        print_kitchen_receipt=False,
+        print_kitchen_receipt=False, kitchen_ticket_mode=None,
         receipt_config_json=None,
         inventory_enabled=False,
         wastage_approval_threshold_cents=0,

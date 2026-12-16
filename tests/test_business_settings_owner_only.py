@@ -88,7 +88,7 @@ def make_business(business_id, **overrides):
         eft_branch_code=None, eft_reference_prefix=None,
         vat_registered=False, vat_number=None, vat_rate_basis_points=0, vat_inclusive_pricing=True,
         receipt_paper_width_mm=80, receipt_auto_print=True, receipt_copies=1,
-        print_kitchen_receipt=False, receipt_config_json=None,
+        print_kitchen_receipt=False, kitchen_ticket_mode=None, receipt_config_json=None,
         receipt_reference_asset_id=None, menu_reference_asset_id=None,
         inventory_enabled=False, digital_receipts_enabled=False,
         delivery_platforms_enabled=False, uber_eats_enabled=False, mrd_enabled=False,
