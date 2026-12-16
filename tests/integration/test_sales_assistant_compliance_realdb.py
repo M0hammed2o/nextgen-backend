@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import delete, func, select, text, update
@@ -35,6 +35,7 @@ from tests.integration.test_sales_assistant_realdb import (  # noqa: F401  (fixt
     PAST,
     SAST,
     T0,
+    at,
     _admin,
     _call,
     _client,
@@ -275,7 +276,7 @@ def test_rotation_misconfiguration_is_refused(monkeypatch):
 
 # ── AI Email Outreach honours the do-not-contact list ────────────────────────
 
-@pytest.mark.skip(reason="BLOCKED on production main: exercises the AI Email Outreach suppression integration (import-confirm / send-list routes) that exists only on the unreleased release candidate. Re-enable when that candidate merges (see docs/MIA_IMPLEMENTATION_LEDGER.md).")
+
 async def test_ai_email_outreach_never_emails_somebody_on_the_suppression_list(db, clean):
     admin = await _admin(db)
     await service.add_suppression(db, phone="082 555 0301", email=None, reason="OPT_OUT_REQUEST", note=None, actor=admin.id)
@@ -303,7 +304,7 @@ async def test_ai_email_outreach_never_emails_somebody_on_the_suppression_list(d
     await assert_sendable(db, fine)
 
 
-@pytest.mark.skip(reason="BLOCKED on production main: exercises the AI Email Outreach suppression integration (import-confirm / send-list routes) that exists only on the unreleased release candidate. Re-enable when that candidate merges (see docs/MIA_IMPLEMENTATION_LEDGER.md).")
+
 async def test_ai_email_import_confirm_flags_suppressed_contacts(db, clean):
     admin = await _admin(db)
     await service.add_suppression(db, phone="082 555 0311", email=None, reason="OPT_OUT_REQUEST", note=None, actor=admin.id)
@@ -328,7 +329,7 @@ async def test_ai_email_import_confirm_flags_suppressed_contacts(db, clean):
         await db.commit()
 
 
-@pytest.mark.skip(reason="BLOCKED on production main: exercises the AI Email Outreach suppression integration (import-confirm / send-list routes) that exists only on the unreleased release candidate. Re-enable when that candidate merges (see docs/MIA_IMPLEMENTATION_LEDGER.md).")
+
 async def test_ai_email_send_list_fails_closed_when_the_lookup_key_is_missing(db, clean, monkeypatch):
     admin = await _admin(db)
     await service.add_suppression(db, phone="082 555 0321", email=None, reason="OPT_OUT_REQUEST", note=None, actor=admin.id)
@@ -414,7 +415,9 @@ async def test_only_the_seeding_path_creates_synthetic_leads_and_they_can_be_sim
     await db.commit()
     assert len({l.business_name for l in more}) == 2
     recs = (await db.execute(select(SalesConsentRecord).where(SalesConsentRecord.evidence_type == "OTHER"))).scalars().all()
-    assert len(recs) == 3 and all(r_.recorded_by_admin_user_id is None and r_.verified_by_admin_user_id is None for r_ in recs)
+    # 3 seeded leads x (VOICE_CALL + EMAIL): since 0058g synthetic leads also carry a synthetic e-mail consent
+    assert sorted(r_.channel for r_ in recs) == ["EMAIL"] * 3 + ["VOICE_CALL"] * 3
+    assert all(r_.recorded_by_admin_user_id is None and r_.verified_by_admin_user_id is None for r_ in recs)
 
 
 # ── Callbacks count toward the cap and gap; the window holds the whole call ──
@@ -424,7 +427,7 @@ async def test_a_due_callback_still_respects_the_attempt_cap(db, clean):
     await _call(db, lead, "BUSY_CALLBACK")
     await db.execute(update(SalesLead).where(SalesLead.id == lead.id).values(call_attempts=3))
     await db.commit()
-    due = await _call(db, lead, "INTERESTED_RESTAURANT_OWNER", at=datetime(2026, 12, 8, 10, 0, tzinfo=SAST))
+    due = await _call(db, lead, "INTERESTED_RESTAURANT_OWNER", at=at(7, 10, 0))
     assert due.status == "BLOCKED" and "MAX_ATTEMPTS_REACHED" in due.blocked_codes and "CALLBACK_NOT_DUE" not in due.blocked_codes
 
 
@@ -432,18 +435,18 @@ async def test_the_calling_window_covers_the_whole_call(db, clean):
     lead = await _lead(db)
     await service.update_settings(db, {"max_call_seconds": 480}, None)
     await db.commit()
-    at = lambda h, m: datetime(2026, 12, 1, h, m, tzinfo=SAST)   # noqa: E731  Tuesday, default window 09:00-17:00
-    late = await _call(db, lead, "INTERESTED_RESTAURANT_OWNER", at=at(16, 55))
+    tue = lambda h, m: at(0, h, m)   # noqa: E731  Tuesday, default window 09:00-17:00
+    late = await _call(db, lead, "INTERESTED_RESTAURANT_OWNER", at=tue(16, 55))
     assert late.status == "BLOCKED" and late.blocked_codes == ["CALL_WOULD_END_AFTER_WINDOW"]
-    inside = await _call(db, lead, "INTERESTED_RESTAURANT_OWNER", at=at(16, 50))        # ends 16:58 at the latest
+    inside = await _call(db, lead, "INTERESTED_RESTAURANT_OWNER", at=tue(16, 50))        # ends 16:58 at the latest
     assert inside.status == "COMPLETED"
 
 
 async def test_next_window_respects_the_call_length(db, clean):
     st = await compliance.get_settings_row(db)
-    nxt = compliance.next_window_open(datetime(2026, 12, 1, 16, 55, tzinfo=SAST), st, st.max_call_seconds)
+    nxt = compliance.next_window_open(at(0, 16, 55), st, st.max_call_seconds)
     # first slot of the next working morning on the 15-minute grid: the whole 8-minute call fits, tonight's 16:55 does not
-    assert datetime(2026, 12, 2, 9, 0, tzinfo=SAST) <= nxt < datetime(2026, 12, 2, 9, 15, tzinfo=SAST)
+    assert at(1, 9, 0) <= nxt < at(1, 9, 15)
 
 
 # ── NCC opt-out registry import (file only) ──────────────────────────────────
@@ -489,16 +492,31 @@ async def test_registry_import_dry_run_then_apply(db, clean):
     assert audit and "5550501" not in json.dumps(audit)
 
 
-# ── The simulation-only guarantee is untouched ───────────────────────────────
+# ── The simulation-only guarantee: calls untouched; campaigns LIVE only with a recorded e-mail authorisation (0058h) ──
 
 async def test_simulation_only_constraints_are_unchanged(db, clean):
     defs = dict((await db.execute(text(
         "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname IN "
-        "('ck_sales_campaigns_simulation_only', 'ck_sales_calls_simulation_only')"))).all())
-    assert set(defs) == {"ck_sales_campaigns_simulation_only", "ck_sales_calls_simulation_only"}
-    assert all(d == "CHECK (((mode)::text = 'SIMULATION'::text))" for d in defs.values()), defs
+        "('ck_sales_campaigns_simulation_only', 'ck_sales_calls_simulation_only', 'ck_sales_campaigns_mode_gate')"))).all())
+    assert set(defs) == {"ck_sales_calls_simulation_only", "ck_sales_campaigns_mode_gate"}
+    assert defs["ck_sales_calls_simulation_only"] == "CHECK (((mode)::text = 'SIMULATION'::text))"
     lead = await _lead(db)
     with pytest.raises(DBAPIError):
         await db.execute(text("INSERT INTO sales_calls (id, lead_id, mode, provider, status, review_status, cost_basis) "
                               "SELECT gen_random_uuid(), :l, 'LIVE', 'x', 'DIALING', 'NONE', 'ESTIMATED'"), {"l": lead.id})
     await db.rollback()
+    ins = ("INSERT INTO sales_campaigns (id, name, mode, status, channel, max_attempts_per_lead, min_hours_between_attempts, "
+           "daily_call_cap, budget_cap_cents, spent_cents, audience, max_follow_ups, follow_up_days, daily_send_cap, "
+           "live_authorised_by_admin_user_id, live_authorised_at, live_copy_sha256, created_at, updated_at) "
+           "VALUES (gen_random_uuid(), 'x', :mode, 'DRAFT', :ch, 1, 48, 0, 0, 0, '{}', 1, 5, 10, :by, :at, :h, now(), now())")
+    admin = (await db.execute(text("SELECT id FROM admin_users LIMIT 1"))).scalar_one_or_none()
+    full = {"by": admin, "at": datetime.now(timezone.utc), "h": "0" * 64}
+    for mode, ch, auth in (("LIVE", "EMAIL", {"by": None, "at": None, "h": None}),      # no authorisation
+                           ("LIVE", "EMAIL", full | {"h": None}),                     # no copy fingerprint
+                           ("LIVE", "CALL", full)):                                    # calls never go live
+        with pytest.raises(DBAPIError, match="ck_sales_campaigns_mode_gate"):
+            await db.execute(text(ins), {"mode": mode, "ch": ch, **auth})
+        await db.rollback()
+    if admin is not None:                                                             # the one valid LIVE shape
+        await db.execute(text(ins), {"mode": "LIVE", "ch": "EMAIL", **full})
+        await db.rollback()

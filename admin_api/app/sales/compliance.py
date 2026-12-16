@@ -257,10 +257,15 @@ async def get_settings_row(db: AsyncSession, *, for_update: bool = False) -> Sal
 
 async def valid_voice_consent(db: AsyncSession, lead_id: uuid.UUID, now: datetime) -> tuple[SalesConsentRecord | None, bool]:
     """(usable consent, any_unverified_grant)."""
+    return await valid_consent(db, lead_id, now, channel="VOICE_CALL")
+
+
+async def valid_consent(db: AsyncSession, lead_id: uuid.UUID, now: datetime, *, channel: str) -> tuple[SalesConsentRecord | None, bool]:
+    """(usable consent for this channel, any_unverified_grant). Same four-eyes and expiry rules for every channel."""
     rows = (await db.execute(
         select(SalesConsentRecord).where(
             SalesConsentRecord.lead_id == lead_id,
-            SalesConsentRecord.channel == "VOICE_CALL",
+            SalesConsentRecord.channel == channel,
             SalesConsentRecord.status == "GRANTED",
         )
     )).scalars().all()
@@ -328,6 +333,42 @@ async def is_suppressed(db: AsyncSession, lead: SalesLead) -> list[str]:
     phone_hashes = list(dict.fromkeys(([lead.phone_hash] if lead.phone_hash else []) + (identity.phone_hashes(phone) if phone else [])))
     email_hashes = list(dict.fromkeys(([lead.email_hash] if lead.email_hash else []) + (identity.email_hashes(email) if email else [])))
     return await suppression_codes(db, phone_hashes=phone_hashes, email_hashes=email_hashes, phone=phone, email=email)
+
+
+async def email_eligibility(db: AsyncSession, lead: SalesLead, *, now: datetime, settings: SalesSettings,
+                            campaign: SalesCampaign | None = None, mode: str = "SIMULATION",
+                            live_enabled: bool = False) -> Eligibility:
+    """May Mia send this lead a marketing e-mail? POPIA s69: only with verified EMAIL consent (or an existing-customer
+    basis recorded as consent). A published address is never consent. SIMULATION may only reach synthetic leads.
+    LIVE (0058h) additionally needs the deployment switch (live_enabled = MIA_CAMPAIGNS_LIVE and MIA_EMAIL_LIVE) and a
+    recorded authorisation on the campaign, and never reaches a synthetic lead."""
+    codes: list[str] = []
+    if settings.emergency_stop:
+        codes.append("EMERGENCY_STOP")
+    if campaign is not None and campaign.status != "ACTIVE":
+        codes.append("CAMPAIGN_NOT_ACTIVE")
+    if mode not in ("SIMULATION", "LIVE"):
+        codes.append("LIVE_MODE_NOT_AVAILABLE")
+    if mode == "LIVE":
+        if not live_enabled:
+            codes.append("LIVE_NOT_ENABLED")
+        if campaign is not None and not (campaign.live_authorised_at and campaign.live_copy_sha256):
+            codes.append("LIVE_NOT_AUTHORISED")
+        if lead.is_synthetic:
+            codes.append("SYNTHETIC_IN_LIVE")
+    if mode == "SIMULATION" and not lead.is_synthetic:
+        codes.append("REAL_LEAD_IN_SIMULATION")
+    if not lead.email_hash:
+        codes.append("NO_EMAIL")
+    if lead.do_not_contact:
+        codes.append("DO_NOT_CONTACT")
+    if lead.status in BLOCKING_STATUSES and BLOCKING_STATUSES[lead.status] not in codes:
+        codes.append(BLOCKING_STATUSES[lead.status])
+    codes += [c for c in await is_suppressed(db, lead) if c not in codes]
+    consent, unverified = await valid_consent(db, lead.id, now, channel="EMAIL")
+    if consent is None:
+        codes.append("CONSENT_UNVERIFIED" if unverified else "NO_LAWFUL_BASIS")
+    return Eligibility(eligible=not codes, codes=codes, consent_id=consent.id if consent else None)
 
 
 def _month_start(now: datetime) -> datetime:

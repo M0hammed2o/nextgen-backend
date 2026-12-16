@@ -149,6 +149,9 @@ class Settings(BaseSettings):
     MARKETING_CONTACT_ALLOWED_ORIGINS: str = "https://nextgenintelligence.co.za,https://www.nextgenintelligence.co.za"
     MARKETING_CONTACT_RATE_LIMIT: str = "5/minute;20/day"
     MARKETING_CONTACT_NOTIFY_TO: str = "info@nextgenintelligence.co.za"
+    # Reply-To on the customer acknowledgement: Mia's mailbox, so replies join her threaded conversation history
+    # (owner decision 2026-12-15). Founder notifications still go to MARKETING_CONTACT_NOTIFY_TO.
+    MARKETING_ACK_REPLY_TO: str = "mia@nextgenintelligence.co.za"
     TURNSTILE_SECRET_KEY: str = ""  # optional Cloudflare Turnstile; when set, a valid token is required
 
     # Mia outbound mail (Migadu SMTP). Blank username/password = emails stay queued (pending), never lost.
@@ -158,6 +161,51 @@ class Settings(BaseSettings):
     MIA_SMTP_PASSWORD: str = ""
     MIA_FROM_ADDRESS: str = "mia@nextgenintelligence.co.za"
     MIA_FROM_NAME: str = "Mia, NextGen Intelligence AI assistant"
+    # Mia email management (admin_api/app/sales/mail). Off by default. MIA_EMAIL_ENABLED lets the worker run the
+    # cycle; MIA_EMAIL_LIVE switches from the simulated mailbox/sender to real IMAP/SMTP (needs the owner's approval
+    # and the mailbox password). Replies are drafts a person approves unless the category is listed in
+    # MIA_AUTO_SEND_CATEGORIES (empty = nothing is sent without approval).
+    MIA_EMAIL_ENABLED: bool = False
+    MIA_EMAIL_LIVE: bool = False
+    MIA_IMAP_HOST: str = "imap.migadu.com"
+    MIA_IMAP_PORT: int = 993
+    MIA_IMAP_USERNAME: str = ""
+    MIA_IMAP_PASSWORD: str = ""
+    MIA_AUTO_SEND_CATEGORIES: str = ""
+    # Internal pilot: when set (comma-separated addresses and/or @domains), a LIVE sender delivers customer-facing mail
+    # ONLY to these recipients; anything else is cancelled at send time. Founder notifications are unaffected.
+    MIA_PILOT_RECIPIENTS: str = ""
+    # LIVE e-mail campaigns (campaign_mail.py, 0058h): needs this AND MIA_EMAIL_LIVE, plus a super-admin authorisation
+    # of each campaign's exact copy, plus the final pre-send check. Off until the owner approves a live campaign.
+    MIA_CAMPAIGNS_LIVE: bool = False
+    MIA_FOLLOW_UP_DAYS: int = 3
+    MIA_DAILY_SUMMARY_HOUR: int = 7
+    MIA_CONSULTATION_REP_ID: str = ""
+    # Free-consultation length and the gap kept clear before and after it (admin_api/app/sales/consultations.py).
+    # Working hours come from the rep's sales_rep_working_hours (default Mon-Fri 09:00-17:00 SAST).
+    MIA_CONSULTATION_MINUTES: int = 30
+    MIA_CONSULTATION_BUFFER_MINUTES: int = 15
+    # Lead research (admin_api/app/sales/research). Simulated source unless MIA_RESEARCH_LIVE: then only URLs the
+    # owner submits are fetched (robots.txt honoured, size/time bounded); no search API, no purchased lists.
+    MIA_RESEARCH_LIVE: bool = False
+    # Automated discovery (needs MIA_RESEARCH_LIVE too): candidates from OpenStreetMap data (ODbL), each verified on its
+    # own website. Data from MIA_OSM_EXTRACT_PATH (built by scripts/mia_osm_extract.py from Geofabrik's free download)
+    # or MIA_OVERPASS_URL (a server the owner runs or pays for; the public FOSSGIS servers are refused - their policy
+    # excludes commercial use). Off until the owner approves; see docs/MIA_DISCOVERY_SOURCES.md.
+    MIA_RESEARCH_DISCOVERY: bool = False
+    MIA_OSM_EXTRACT_PATH: str = ""
+    MIA_OVERPASS_URL: str = ""
+    # Mia's model provider: "none" (rules only, default), "openai" (reuses OPENAI_API_KEY), "local" (an
+    # OpenAI-compatible endpoint such as Ollama on the owner's Mac Mini; optional, never required - any failure
+    # falls back to rules). Budget and rate limit live in mia_controls (dashboard).
+    MIA_LLM_PROVIDER: str = "none"
+    MIA_LLM_MODEL: str = "gpt-4o-mini"
+    MIA_LLM_LOCAL_URL: str = ""
+    MIA_LLM_LOCAL_MODEL: str = "llama3.1:8b"
+    MIA_LLM_TIMEOUT_SECONDS: int = 12
+    # Generative reply drafting (admin_api/app/sales/mail/compose_ai.py). Needs a provider AND an AI budget > 0 on the
+    # dashboard. Model-written drafts are always held for a person's approval.
+    MIA_LLM_DRAFTING: bool = False
 
     # ── NextGen internal AI sales assistant "Mia" (docs/SALES_ASSISTANT.md) ─
     # OFF by default: every /admin/sales-assistant route answers 404 until on.

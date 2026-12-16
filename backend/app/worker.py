@@ -19,6 +19,7 @@ The bot pipeline (pipeline.py, state_machine.py, etc.) is NOT modified.
 The worker wrapper provides the DB session; the pipeline handles everything else.
 """
 
+import asyncio
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -710,11 +711,70 @@ async def send_due_marketing_enquiry_emails(ctx) -> None:
         return
     from backend.app.db.session import async_session_factory
 
-    try:
+    from backend.app.marketing.mailer import HARD_DEADLINE_SECONDS
+
+    async def _run():
         async with async_session_factory() as db:
             await send_due(db, settings)
+
+    try:
+        await asyncio.wait_for(_run(), HARD_DEADLINE_SECONDS)
+    except asyncio.TimeoutError:
+        logger.warning("marketing enquiry email sweep hit its hard deadline; leased rows recover after mailer.LEASE")
     except Exception:
         logger.exception("marketing enquiry email sweep failed")
+
+
+async def run_mia_email_cycle(ctx) -> None:
+    """Mia email management (admin_api/app/sales/mail/engine.py). No-op unless MIA_EMAIL_ENABLED and
+    SALES_ASSISTANT_ENABLED are both on. Simulated mailbox/sender unless MIA_EMAIL_LIVE is on with credentials.
+    Bounded (engine.RUN_BUDGET_SECONDS, 50 messages per poll) so it cannot crowd out ordering jobs."""
+    settings = get_settings()
+    if not (settings.MIA_EMAIL_ENABLED and settings.SALES_ASSISTANT_ENABLED):
+        return
+    from admin_api.app.sales.mail import engine as mia_mail  # platform-plane module, imported only when enabled
+    from admin_api.app.sales.mail.providers import get_providers
+    from backend.app.db.session import async_session_factory
+
+    from backend.app.marketing.mailer import HARD_DEADLINE_SECONDS
+
+    mailbox, sender = get_providers(settings)
+
+    async def _run():
+        async with async_session_factory() as db:
+            return await mia_mail.run_cycle(db, settings, mailbox, sender)
+
+    try:
+        res = await asyncio.wait_for(_run(), HARD_DEADLINE_SECONDS)
+        logger.info("mia email cycle: %s", res)
+    except asyncio.TimeoutError:
+        logger.warning("mia email cycle hit its hard deadline; leased rows recover after mailer.LEASE")
+    except Exception:
+        logger.exception("mia email cycle failed")
+
+
+async def run_mia_research(ctx) -> None:
+    """Mia's scheduled lead research (admin_api/app/sales/research.py), once a day at 03:15 SAST. No-op unless
+    SALES_ASSISTANT_ENABLED; then it only works if the owner switched research on (mia_controls) and within the
+    research budget. Simulated source unless MIA_RESEARCH_LIVE. Hard deadline like the e-mail jobs."""
+    settings = get_settings()
+    if not settings.SALES_ASSISTANT_ENABLED:
+        return
+    from admin_api.app.sales import research
+    from backend.app.db.session import async_session_factory
+
+    async def _run():
+        async with async_session_factory() as db:
+            r = await research.run(db, settings, datetime.now(timezone.utc))
+            await db.commit()
+            return r.status, r.created, r.requests_used
+
+    try:
+        logger.info("mia research: %s", await asyncio.wait_for(_run(), 55))
+    except asyncio.TimeoutError:
+        logger.warning("mia research hit its hard deadline; the transaction was rolled back")
+    except Exception:
+        logger.exception("mia research failed")
 
 
 class WorkerSettings:
@@ -742,7 +802,11 @@ class WorkerSettings:
 
     cron_jobs = [
         # Website contact form emails — every minute (no-op unless enabled + SMTP configured).
-        cron(send_due_marketing_enquiry_emails, second=15, run_at_startup=False),
+        # Timeouts outlive any send already started (mailer.HARD_DEADLINE_SECONDS); the lease stops overlapping runs
+        # sending the same row. The Mia cycle runs every 3 minutes so a cycle never overlaps the next.
+        cron(send_due_marketing_enquiry_emails, second=15, run_at_startup=False, timeout=170),
+        cron(run_mia_email_cycle, minute=set(range(1, 60, 3)), second=40, run_at_startup=False, timeout=170),
+        cron(run_mia_research, hour=1, minute=15, second=0, run_at_startup=False, timeout=60),   # 03:15 SAST
         # Deliver pending outbox messages — every 5 seconds.
         cron(
             run_outbox_batch,

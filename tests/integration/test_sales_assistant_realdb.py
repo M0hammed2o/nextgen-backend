@@ -46,7 +46,30 @@ from shared.models.sales_assistant import (
 from tests.integration._db import get_session_factory
 
 SAST = ZoneInfo("Africa/Johannesburg")
-T0 = datetime(2026, 12, 1, 10, 0, tzinfo=SAST)
+
+
+def _next_clean_tuesday(start: datetime) -> datetime:
+    """BUG-0294: a deterministic Tuesday 10:00 SAST at least 7 days after `start`, with no
+    SA public holiday from that Tuesday through the following Monday. Tests offset T0 by up
+    to +11 days and assume Tue=weekday, Sat=half day, so two whole weeks must be holiday-free.
+    Derived from the real clock because rows are stamped by the database's now()."""
+    d = (start + timedelta(days=7)).date()
+    while True:
+        if d.weekday() == 1:
+            week = {d + timedelta(days=i) for i in range(14)}
+            hols = set().union(*(compliance.sa_public_holidays(y) for y in {x.year for x in week}))
+            if not week & hols:
+                return datetime(d.year, d.month, d.day, 10, 0, tzinfo=SAST)
+        d += timedelta(days=1)
+
+
+T0 = _next_clean_tuesday(datetime.now(SAST))
+
+
+def at(days: int, hour: int, minute: int = 0) -> datetime:
+    """Local SAST wall-clock time `days` after T0's date (T0 is a Tuesday; +1 = Wednesday ...)."""
+    d = T0.date() + timedelta(days=days)
+    return datetime(d.year, d.month, d.day, hour, minute, tzinfo=SAST)
 # Consent is evidence of something that already happened: always in real past time.
 PAST = datetime.now(SAST) - timedelta(days=3)
 EXPIRES = PAST + timedelta(days=300)    # every consent now carries an expiry (<= 365 days from when it was obtained)
@@ -245,7 +268,7 @@ async def test_interested_owner_books_a_confirmed_demo_and_crm_updates(db, clean
     assert call.transcript_purge_after == T0 + timedelta(days=90)
     appt = (await db.execute(select(SalesAppointment).where(SalesAppointment.lead_id == lead.id))).scalar_one()
     assert appt.status == "CONFIRMED" and appt.calendar_event_id.startswith("mock-evt-")
-    assert appt.start_at == datetime(2026, 12, 8, 10, 0, tzinfo=SAST)      # "Tuesday" said on a Tuesday = next week
+    assert appt.start_at == at(7, 10, 0)      # "Tuesday" said on a Tuesday = next week
     assert appt.assigned_admin_user_id == rep.id and appt.demo_type == "POS" and appt.contact_method == "EMAIL"
     assert (lead.status, lead.interest_level, lead.call_attempts, lead.demo_requested) == ("DEMO_CONFIRMED", "HIGH", 1, True)
     msg = (await db.execute(select(SalesPreparedMessage).where(SalesPreparedMessage.lead_id == lead.id))).scalar_one()
@@ -315,7 +338,7 @@ async def test_db_refuses_a_confirmed_appointment_without_a_calendar_event(db, c
 async def test_calendar_conflict_offers_alternatives_and_books_one(db, clean):
     rep = await _admin(db)
     lead = await _lead(db, assigned_admin_user_id=rep.id)
-    busy_start = datetime(2026, 12, 8, 10, 0, tzinfo=SAST)
+    busy_start = at(7, 10, 0)
     db.add(SalesCalendarBlock(admin_user_id=rep.id, start_at=busy_start, end_at=busy_start + timedelta(hours=1), label="busy"))
     await db.commit()
     call = await _call(db, lead, "CALENDAR_CONFLICT")
@@ -423,14 +446,14 @@ async def test_callback_is_honoured_at_the_requested_time_only(db, clean):
     lead = await _lead(db)
     await _call(db, lead, "BUSY_CALLBACK")
     await db.refresh(lead)
-    assert lead.status == "REQUESTED_CALLBACK" and lead.callback_at == datetime(2026, 12, 3, 9, 0, tzinfo=SAST)
-    early = await _call(db, lead, "INTERESTED_RESTAURANT_OWNER", at=datetime(2026, 12, 2, 10, 0, tzinfo=SAST))
+    assert lead.status == "REQUESTED_CALLBACK" and lead.callback_at == at(2, 9, 0)
+    early = await _call(db, lead, "INTERESTED_RESTAURANT_OWNER", at=at(1, 10, 0))
     assert "CALLBACK_NOT_DUE" in early.blocked_codes
     # CHANGED (0088, BUG-0252): a callback is an attempt like any other, so it also respects the minimum gap between
     # attempts (default 72 h). Due at 09:05 on 3 Dec is only ~47 h after the 1 Dec call: held back until the gap has passed.
-    due = await _call(db, lead, "INTERESTED_RESTAURANT_OWNER", at=datetime(2026, 12, 3, 9, 5, tzinfo=SAST))
+    due = await _call(db, lead, "INTERESTED_RESTAURANT_OWNER", at=at(2, 9, 5))
     assert due.status == "BLOCKED" and "TOO_SOON_SINCE_LAST_ATTEMPT" in due.blocked_codes and "CALLBACK_NOT_DUE" not in due.blocked_codes
-    ok = await _call(db, lead, "INTERESTED_RESTAURANT_OWNER", at=datetime(2026, 12, 4, 10, 5, tzinfo=SAST))
+    ok = await _call(db, lead, "INTERESTED_RESTAURANT_OWNER", at=at(3, 10, 5))
     assert ok.status == "COMPLETED"
 
 
@@ -618,7 +641,7 @@ async def test_reschedule_cancel_and_confirm_pending(db, clean):
 async def test_booking_refuses_weekends_and_conflicts(db, clean):
     rep = await _admin(db)
     lead = await _lead(db)
-    for start in (datetime(2026, 12, 5, 10, 0, tzinfo=SAST), datetime(2026, 12, 2, 18, 0, tzinfo=SAST)):
+    for start in (at(4, 10, 0), at(1, 18, 0)):
         with pytest.raises(AppError) as e:
             await service.book_appointment(db, lead=lead, call_id=None, rep_id=rep.id, start=start, minutes=30, demo_type="POS",
                                            meeting_format="VIDEO", contact_method=None, calendar=cal.get_calendar("MOCK"),
@@ -895,3 +918,27 @@ async def test_http_naive_datetime_is_rejected(db, clean):
     async with _client() as c:
         r = await c.post(f"{BASE}/leads/{lead.id}/simulate-call", headers=h, json={"simulated_at": "2026-12-01T10:00:00"})
         assert r.status_code == 422
+
+
+# ── Database security: same standard as the contact-form tables (0058d) ──────
+
+async def test_every_sales_table_has_rls_and_no_api_role_access(db):
+    import importlib.util
+    import pathlib
+    path = pathlib.Path(__file__).resolve().parents[2] / "shared" / "migrations" / "versions" / "0058d_sales_rls.py"
+    spec = importlib.util.spec_from_file_location("m0058d", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    actual = set((await db.execute(text(
+        "select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace "
+        "where n.nspname = 'public' and c.relkind = 'r' and c.relname like 'sales\\_%'"))).scalars())
+    assert actual == set(mod.TABLES), "a new sales_* table must be added to 0058d-style RLS hardening"
+    rows = (await db.execute(text(
+        "select relname, relrowsecurity from pg_class where relname = any(:t)"), {"t": list(actual)})).all()
+    assert all(on for _, on in rows)
+    roles = set((await db.execute(text("select rolname from pg_roles where rolname in ('anon','authenticated')"))).scalars())
+    for role in roles:
+        for t in actual:
+            granted = (await db.execute(text("select has_table_privilege(:r, :t, 'SELECT,INSERT,UPDATE,DELETE')"),
+                                        {"r": role, "t": f"public.{t}"})).scalar_one()
+            assert granted is False, (role, t)

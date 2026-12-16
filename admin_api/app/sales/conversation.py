@@ -62,10 +62,11 @@ async def run_call(
     is_mobile: bool,
     recorded: bool,
     clock: Callable[[], datetime],
+    inbound: bool = False,
 ) -> ConversationResult:
     t0 = clock()
     try:
-        dial = await line.dial(to_e164, call_ref)
+        dial = await (line.accept(call_ref) if inbound else line.dial(to_e164, call_ref))
     except ProviderOutage as e:
         return ConversationResult("FAILED", "NONE", "PROVIDER_ERROR", error=str(e))
 

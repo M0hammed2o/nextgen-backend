@@ -23,6 +23,8 @@ from email_validator import EmailNotValidError, validate_email
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from admin_api.app.services.ai_email_suppression import suppression_for
+
 from backend.app.core.errors import AppError
 from shared.models.ai_emails import AiEmailImportBatch, AiEmailLead
 
@@ -422,6 +424,7 @@ async def apply_confirm(
     updated_count = 0
     skipped_count = 0
     created_lead_ids: list[str] = []
+    suppressed_count = 0
 
     for row in batch.preview_rows_json:
         row_number = row["row_number"]
@@ -450,6 +453,9 @@ async def apply_confirm(
                     value = data.get(field)
                     if value:
                         setattr(lead, field, value)
+                if await suppression_for(db, email=data.get("email"), phone=data.get("phone")):
+                    lead.do_not_contact = True        # on the Mia do-not-contact list: never e-mailed
+                    suppressed_count += 1
                 if data.get("do_not_contact"):
                     # Only ever flips true — re-importing never silently clears an
                     # existing do_not_contact flag a human may have set for other reasons.
@@ -460,6 +466,8 @@ async def apply_confirm(
             # "create_anyway", or "update" with no existing_lead_id (in-batch
             # duplicate — nothing to update against yet): fall through to create.
 
+        on_suppression_list = bool(await suppression_for(db, email=data.get("email"), phone=data.get("phone")))
+        suppressed_count += int(on_suppression_list)
         lead = AiEmailLead(
             business_name=data["business_name"],
             category=data.get("category"),
@@ -473,8 +481,8 @@ async def apply_confirm(
             source_url=data.get("source_url"),
             preferred_contact_method=data.get("preferred_contact_method", "unknown"),
             verification_status=data.get("verification_status", "unverified"),
-            lead_status=data.get("lead_status", "new"),
-            do_not_contact=data.get("do_not_contact", False),
+            lead_status="do_not_contact" if on_suppression_list else data.get("lead_status", "new"),
+            do_not_contact=data.get("do_not_contact", False) or on_suppression_list,
             research_notes=data.get("research_notes"),
             import_batch_id=batch.id,
         )
@@ -494,4 +502,5 @@ async def apply_confirm(
         "updated_count": updated_count,
         "skipped_count": skipped_count,
         "created_lead_ids": created_lead_ids,
+        "suppressed_count": suppressed_count,
     }

@@ -36,6 +36,8 @@ from shared.models.stocktake import StocktakeLine, StocktakeSession
 from shared.models.till import TillSession
 from shared.models.usage_alert import UsageAlert
 from shared.models.marketing_enquiry import MarketingEnquiry, MarketingEnquiryEvent
+from shared.models.mia_email import MiaConsultationRequest, MiaEmailMessage, MiaEmailOutbox, MiaEmailThread, MiaMailboxState
+from shared.models.mia_growth import MiaAiUsage, MiaControl, MiaResearchCompany, MiaResearchContact, MiaResearchRun, MiaResearchSource
 from shared.models.sales_assistant import (
     SalesAppointment,
     SalesCalendarBlock,

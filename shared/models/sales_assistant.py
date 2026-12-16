@@ -70,6 +70,7 @@ LEAD_SOURCES = (
     "EXISTING_CUSTOMER",
     "EVENT",
     "SYNTHETIC",
+    "PUBLIC_RESEARCH",     # promoted from mia_research_companies (0058g); public data, never consent by itself
 )
 INTEREST_LEVELS = ("UNKNOWN", "NONE", "LOW", "MEDIUM", "HIGH")
 CONSENT_CHANNELS = ("VOICE_CALL", "WHATSAPP", "EMAIL", "SMS")
@@ -93,9 +94,13 @@ SUPPRESSION_REASONS = (
     "ERASURE_REQUEST",
     "REFUSED_ON_CALL",     # "not interested": a refusal kept so the person is never called again (Guidance Note 7.3.5)
     "NCC_REGISTRY",        # imported from a National Consumer Commission opt-out registry file (file upload only)
+    "HARD_BOUNCE",         # e-mail permanently undeliverable (5.x.x delivery report); never e-mailed again (0058f)
 )
 CAMPAIGN_STATUSES = ("DRAFT", "ACTIVE", "PAUSED", "COMPLETED", "CANCELLED")
-CAMPAIGN_LEAD_STATUSES = ("QUEUED", "DONE", "SKIPPED_INELIGIBLE", "REMOVED")
+CAMPAIGN_LEAD_STATUSES = ("QUEUED", "DONE", "SKIPPED_INELIGIBLE", "REMOVED",
+                          # e-mail campaigns (0058g): a reply, unsubscribe or bounce suspends the sequence for that lead
+                          "REPLIED", "UNSUBSCRIBED", "BOUNCED", "SUSPENDED")
+CAMPAIGN_CHANNELS = ("CALL", "EMAIL")
 CALL_STATUSES = ("DIALING", "IN_PROGRESS", "COMPLETED", "FAILED", "BLOCKED")
 CALL_OUTCOMES = (
     "DEMO_CONFIRMED",
@@ -305,10 +310,16 @@ class SalesCampaign(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __table_args__ = (
         CheckConstraint(_in("status", CAMPAIGN_STATUSES), name="status"),
         # Widening this needs a reviewed migration plus the pilot sign-off.
-        CheckConstraint("mode = 'SIMULATION'", name="simulation_only"),
+        # 0058h: LIVE only for an EMAIL campaign with a recorded authorisation of the exact copy (campaign_mail.py).
+        CheckConstraint("mode = 'SIMULATION' OR (mode = 'LIVE' AND channel = 'EMAIL' AND live_authorised_by_admin_user_id IS NOT NULL "
+                        "AND live_authorised_at IS NOT NULL AND live_copy_sha256 IS NOT NULL)", name="mode_gate"),
         CheckConstraint("max_attempts_per_lead BETWEEN 1 AND 3", name="attempts_range"),
         CheckConstraint("min_hours_between_attempts >= 24", name="min_gap"),
         CheckConstraint("budget_cap_cents >= 0", name="budget_nonneg"),
+        CheckConstraint(_in("channel", CAMPAIGN_CHANNELS), name="channel"),
+        CheckConstraint("max_follow_ups BETWEEN 0 AND 2", name="follow_ups"),
+        CheckConstraint("follow_up_days BETWEEN 2 AND 30", name="follow_up_days"),
+        CheckConstraint("daily_send_cap BETWEEN 0 AND 500", name="daily_send_cap"),
     )
 
     name: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -324,6 +335,20 @@ class SalesCampaign(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     created_by_admin_user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("admin_users.id", ondelete="SET NULL"), nullable=True
     )
+    # E-mail campaigns (0058g). mode stays SIMULATION-only (constraint above) until the owner authorises live sends.
+    channel: Mapped[str] = mapped_column(String(8), nullable=False, default="CALL", server_default="CALL")
+    audience: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
+    sector: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    subject: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    intro: Mapped[str | None] = mapped_column(Text, nullable=True)            # owner-written opening, guard-checked
+    max_follow_ups: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    follow_up_days: Mapped[int] = mapped_column(Integer, nullable=False, default=5, server_default="5")
+    daily_send_cap: Mapped[int] = mapped_column(Integer, nullable=False, default=25, server_default="25")
+    starts_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    live_authorised_by_admin_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("admin_users.id", ondelete="SET NULL"), nullable=True)
+    live_authorised_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    live_copy_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class SalesCampaignLead(Base, UUIDPrimaryKeyMixin):
@@ -343,6 +368,12 @@ class SalesCampaignLead(Base, UUIDPrimaryKeyMixin):
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_eligibility_codes: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    # E-mail sequence state (0058g)
+    stage: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")   # e-mails sent so far
+    next_send_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    thread_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    replied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    suspended_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
     added_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("now()")
     )

@@ -401,10 +401,10 @@ def test_cost_estimate_matches_hand_calculation():
     stt_usd = 125 / 60 * 0.0048
     tts_usd = 2000 / 1e6 * 15
     llm_usd = 9000 / 1e6 * 0.10 + 600 / 1e6 * 0.50
-    total_cents = (tel_usd + stt_usd + tts_usd + llm_usd) * 17 * 100
+    total_cents = (tel_usd + stt_usd + tts_usd + llm_usd) * 17.61 * 100     # FX verified 2026-12-15
     assert c.billable_seconds == 180
     assert abs(c.total_cents - total_cents) <= 1
-    assert c.telephony_micro == round(tel_usd * 17e6)
+    assert c.telephony_micro == round(tel_usd * 17.61e6)
 
 
 def test_per_second_sip_profile_bills_exact_seconds_and_unanswered_calls_cost_only_setup():
@@ -415,13 +415,21 @@ def test_per_second_sip_profile_bills_exact_seconds_and_unanswered_calls_cost_on
     vm = costs.estimate(costs.CallUsage(connected_seconds=15, answered=True), "twilio_deepgram_azure_mini")
     assert vm.billable_seconds == 60                                   # a machine-answered call bills a minute
     b = costs.estimate(costs.CallUsage(connected_seconds=90, answered=True), "twilio_bundled_voice_agent")
-    assert b.stt_micro == round(90 / 60 * 0.08 * 17e6)                 # bundled AI billed per second
+    assert b.stt_micro == round(90 / 60 * 0.08 * 17.61e6)              # bundled AI billed per second
 
 
 def test_landline_is_cheaper_than_mobile():
     m = costs.estimate(costs.CallUsage(connected_seconds=120, answered=True, is_mobile=True), "twilio_deepgram_azure_mini")
     l = costs.estimate(costs.CallUsage(connected_seconds=120, answered=True, is_mobile=False), "twilio_deepgram_azure_mini")
     assert l.telephony_micro < m.telephony_micro
+
+
+def test_calling_sa_from_a_non_za_caller_id_costs_far_more():
+    # Twilio ZA price page, verified 2026-12-15: mobile from Twilio-ZA $0.0499/min vs from elsewhere $0.3749/min.
+    u = costs.CallUsage(connected_seconds=300, answered=True, is_mobile=True)
+    za, foreign = costs.estimate(u, "twilio_deepgram_azure_mini"), costs.estimate(u, "twilio_non_za_caller_id")
+    assert za.telephony_micro == round((5 * 0.0499 + 0.0075 + 5 * 0.0044) * 17.61e6)
+    assert foreign.telephony_micro == round((5 * 0.3749 + 0.0075 + 5 * 0.0044) * 17.61e6)
 
 
 # Regression (found by the browser E2E, 2026-11-24): the question sentence decides the answer,
@@ -697,3 +705,33 @@ def test_merge_newest_value_wins_and_lists_accumulate():
     assert m["current_system"] == "Excel" and m["decision_maker"] is True and m["timeline_bucket"] == "SHORT"
     assert m["product"] == "POS" and m["problems"] == ["slow orders", "stock"]      # oldest first, de-duplicated
     assert m["open_questions"] == ["Does it do X?"]
+
+
+# ── Inbound calls (mock provider only) ───────────────────────────────────────
+
+async def _inbound(steps, *, recording=False, outage=False):
+    c = LeadContext("Unknown caller", None, (), None, None, recording, False, inbound=True)
+    eng = MiaEngine(c, lambda: NOW)
+    line = MockTelephony(steps=steps, outage=outage)
+    stt, tts = get_speech()
+    res = await run_call(engine=eng, line=line, stt=stt, tts=tts, booker=FakeBooker(), to_e164="",
+                         call_ref="in", max_call_seconds=480, leave_voicemail=False, handover_number=None,
+                         is_mobile=True, recorded=recording, clock=lambda: NOW, inbound=True)
+    return eng, line, res
+
+
+async def test_inbound_call_is_answered_not_dialled_and_discloses_ai():
+    eng, line, res = await _inbound([Say("We run a small restaurant in Pinetown"), Say("that's all, thanks bye")], recording=True)
+    assert line.dialled == []                                   # no outbound call placed
+    assert res.dial_status == "ANSWERED" and res.ai_disclosed
+    first = mia_lines(res)[0]
+    assert "AI assistant" in first and "NextGen Intelligence" in first and "recorded" in first
+    assert "ask for a person" in first
+    assert "calling because" not in first                       # never claims a reason it rang them
+    for text in mia_lines(res):
+        assert not PRICE_FIGURE.search(text), text
+
+
+async def test_inbound_outage_never_speaks():
+    _, line, res = await _inbound([Say("hello")], outage=True)
+    assert res.outcome == "PROVIDER_ERROR" and line.played == [] and res.transcript == []

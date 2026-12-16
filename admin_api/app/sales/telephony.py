@@ -46,6 +46,7 @@ class OutboundTelephony(Protocol):
     name: str
 
     async def dial(self, to_e164: str, call_ref: str) -> DialResult: ...
+    async def accept(self, call_ref: str) -> DialResult: ...      # inbound: answer, never dial
     async def next_event(self) -> CallEvent: ...
     async def play(self, audio: Audio) -> None: ...
     async def stop_playback(self) -> None: ...
@@ -74,6 +75,13 @@ class MockTelephony:
         self.hung_up = False
         self.dialled: list[str] = []
         self._call_id = ""
+
+    async def accept(self, call_ref: str) -> DialResult:
+        """Answer an inbound call. Nothing is dialled, so no outbound call is ever placed."""
+        if self.outage:
+            raise ProviderOutage("mock provider unavailable")
+        self._call_id = f"mock-in-{uuid.uuid4().hex[:12]}"
+        return DialResult("ANSWERED", "HUMAN", 0, self._call_id)
 
     async def dial(self, to_e164: str, call_ref: str) -> DialResult:
         self.dialled.append(to_e164)
