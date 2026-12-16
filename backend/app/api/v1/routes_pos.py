@@ -425,6 +425,7 @@ class POSSettingsResponse(BaseModel):
     receipt_auto_print: bool = True
     receipt_copies: int = 1
     print_kitchen_receipt: bool = False
+    kitchen_ticket_mode: str | None = None
 
     # Inventory — the till shows the quick-wastage action only when enabled
     inventory_enabled: bool = False
@@ -858,6 +859,7 @@ async def get_pos_settings(
         receipt_auto_print=business.receipt_auto_print,
         receipt_copies=business.receipt_copies,
         print_kitchen_receipt=business.print_kitchen_receipt,
+        kitchen_ticket_mode=business.kitchen_ticket_mode,
         inventory_enabled=business.inventory_enabled,
         loyalty_enabled=business.loyalty_enabled,
         staff_live_orders_tab_enabled=business.staff_live_orders_tab_enabled,

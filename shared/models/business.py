@@ -10,7 +10,7 @@ Model 1: whatsapp_access_token_encrypted REMOVED.
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, text
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -19,6 +19,12 @@ from shared.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
 class Business(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "businesses"
+    __table_args__ = (
+        CheckConstraint(
+            "kitchen_ticket_mode IS NULL OR kitchen_ticket_mode IN ('CONSOLIDATED', 'PER_LINE', 'PER_UNIT')",
+            name="kitchen_ticket_mode_valid",
+        ),
+    )
 
     # ── Identity ─────────────────────────────────────────────────────────
     name: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -277,6 +283,12 @@ class Business(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     print_kitchen_receipt: Mapped[bool] = mapped_column(
         Boolean, default=False, nullable=False,
         comment="Also print a kitchen slip on checkout for items needing prep"
+    )
+    kitchen_ticket_mode: Mapped[str | None] = mapped_column(
+        String(16), nullable=True,
+        comment="NULL = not chosen (legacy: no automatic kitchen printing); CONSOLIDATED = one slip per order; "
+                "PER_LINE = one slip per order line / identical product+modifier combination with its quantity; "
+                "PER_UNIT = one slip per physical unit"
     )
     receipt_config_json: Mapped[dict | None] = mapped_column(
         JSONB, nullable=True,

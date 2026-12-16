@@ -5,6 +5,7 @@ Only accessible by OWNER or MANAGER.
 
 import uuid
 from datetime import datetime, timezone
+from typing import Literal
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field, field_validator
@@ -120,6 +121,7 @@ class BusinessSettingsResponse(BaseModel):
     receipt_auto_print: bool = True
     receipt_copies: int = 1
     print_kitchen_receipt: bool = False
+    kitchen_ticket_mode: str | None = None
     receipt_config_json: dict | None = None
     receipt_reference_asset_id: uuid.UUID | None = None
     menu_reference_asset_id: uuid.UUID | None = None
@@ -238,6 +240,7 @@ class BusinessSettingsResponse(BaseModel):
             receipt_auto_print=b.receipt_auto_print,
             receipt_copies=b.receipt_copies,
             print_kitchen_receipt=b.print_kitchen_receipt,
+            kitchen_ticket_mode=b.kitchen_ticket_mode,
             receipt_config_json=b.receipt_config_json,
             receipt_reference_asset_id=b.receipt_reference_asset_id,
             menu_reference_asset_id=b.menu_reference_asset_id,
@@ -363,6 +366,7 @@ class BusinessSettingsUpdate(BaseModel):
     receipt_auto_print: bool | None = None
     receipt_copies: int | None = Field(default=None, ge=1, le=5)
     print_kitchen_receipt: bool | None = None
+    kitchen_ticket_mode: Literal["CONSOLIDATED", "PER_LINE", "PER_UNIT"] | None = None
     receipt_config_json: dict | None = None
     wastage_approval_threshold_cents: int | None = Field(default=None, ge=0)
     # Onboarding reference documents the restaurant uploads about itself.
@@ -549,6 +553,10 @@ async def update_business_settings(
     # they are handled separately so empty strings clear the stored value.
     _CREDENTIAL_FIELDS = {"payment_api_key", "payment_api_secret", "payment_webhook_secret"}
     changed_money_fields = [f for f in _OWNER_ONLY_MONEY_FIELDS if f in update_data]
+    # An explicit null means "not sent": a chosen mode cannot be unset back to NULL through this API (NULL only
+    # ever means "never chosen", the legacy no-auto-print state).
+    if update_data.get("kitchen_ticket_mode", "") is None:
+        update_data.pop("kitchen_ticket_mode")
 
     for field in _ASSET_REFERENCE_FIELDS:
         value = update_data.get(field)
