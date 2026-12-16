@@ -8,15 +8,28 @@ Phase 8: MenuAddOn and MenuItemAddOn added for the unified pricing engine.
 
 import uuid
 
-from sqlalchemy import Boolean, ForeignKey, Integer, String, Text, Table, Column
+from sqlalchemy import Boolean, CheckConstraint, ForeignKey, Integer, String, Text, Table, Column
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from shared.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
+# Kitchen ticket override (migration 0097_kitchen_ticket_rules), same values and CHECK as
+# businesses.kitchen_ticket_mode (0096). NULL = no override: an item inherits its category's mode, a
+# category inherits the business mode. Resolved by the staff till (src/lib/kitchenTickets.ts), item ->
+# category -> business; automatic printing is still gated by the business settings alone.
+_KITCHEN_TICKET_MODE_CHECK = (
+    "kitchen_ticket_mode IS NULL OR kitchen_ticket_mode IN ('CONSOLIDATED', 'PER_LINE', 'PER_UNIT')"
+)
+_KITCHEN_TICKET_MODE_COMMENT = (
+    "NULL = no override (inherit: item -> category -> business); CONSOLIDATED = on the order's one combined "
+    "ticket; PER_LINE = one ticket per identical product+modifier line; PER_UNIT = one ticket per physical unit"
+)
+
 
 class MenuCategory(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "menu_categories"
+    __table_args__ = (CheckConstraint(_KITCHEN_TICKET_MODE_CHECK, name="kitchen_ticket_mode_valid"),)
 
     business_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("businesses.id", ondelete="CASCADE"),
@@ -26,6 +39,9 @@ class MenuCategory(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    kitchen_ticket_mode: Mapped[str | None] = mapped_column(
+        String(16), nullable=True, comment=_KITCHEN_TICKET_MODE_COMMENT,
+    )
 
     # ── Relationships ────────────────────────────────────────────────────
     business = relationship("Business", back_populates="menu_categories")
@@ -113,6 +129,7 @@ class MenuAddOn(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
 class MenuItem(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "menu_items"
+    __table_args__ = (CheckConstraint(_KITCHEN_TICKET_MODE_CHECK, name="kitchen_ticket_mode_valid"),)
 
     business_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("businesses.id", ondelete="CASCADE"),
@@ -156,6 +173,9 @@ class MenuItem(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         comment="False = grab-and-go (drinks, packaged snacks) — a POS sale "
                  "containing only such items skips the kitchen ticket entirely "
                  "and completes immediately. True = needs kitchen preparation."
+    )
+    kitchen_ticket_mode: Mapped[str | None] = mapped_column(
+        String(16), nullable=True, comment=_KITCHEN_TICKET_MODE_COMMENT,
     )
 
     # ── Relationships ────────────────────────────────────────────────────

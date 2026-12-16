@@ -5,6 +5,7 @@ Category delete is blocked when active items are still linked.
 """
 
 import uuid
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, ValidationError, model_validator
@@ -45,12 +46,23 @@ async def _resolve_item_image(db: AsyncSession, business_id: uuid.UUID, image_as
 router = APIRouter(prefix="/business/menu", tags=["menu"])
 
 
+# ── Kitchen ticket override (migration 0097_kitchen_ticket_rules) ───────────
+# Same values as the business-wide BusinessSettingsUpdate.kitchen_ticket_mode (routes_business.py); anything
+# else is a 422. Unlike the business field, an explicit null IS applied here: on a category or item, NULL means
+# "no override, inherit" (item -> category -> business), which is exactly what the manager's "Use category
+# default" / "Use business default" choice sends. Omitting the key leaves the stored value unchanged.
+# The till resolves the effective mode client-side (staff src/lib/kitchenTickets.ts); automatic kitchen printing
+# stays gated by the business settings alone, so an override never switches printing on.
+KitchenTicketMode = Literal["CONSOLIDATED", "PER_LINE", "PER_UNIT"]
+
+
 # ── Category Schemas ─────────────────────────────────────────────────────────
 
 class CategoryCreate(BaseModel):
     name: str = Field(max_length=255)
     description: str | None = None
     sort_order: int = 0
+    kitchen_ticket_mode: KitchenTicketMode | None = None
 
 
 class CategoryUpdate(BaseModel):
@@ -58,6 +70,7 @@ class CategoryUpdate(BaseModel):
     description: str | None = None
     sort_order: int | None = None
     is_active: bool | None = None
+    kitchen_ticket_mode: KitchenTicketMode | None = None
 
 
 class CategoryResponse(BaseModel):
@@ -66,6 +79,8 @@ class CategoryResponse(BaseModel):
     description: str | None
     sort_order: int
     is_active: bool
+    # null = no override (the category's items inherit the business mode). Additive: older clients ignore it.
+    kitchen_ticket_mode: str | None = None
     model_config = {"from_attributes": True}
 
 
@@ -150,6 +165,7 @@ class ItemCreate(BaseModel):
     sort_order: int = 0
     image_asset_id: uuid.UUID | None = None
     requires_preparation: bool = True
+    kitchen_ticket_mode: KitchenTicketMode | None = None
 
     @model_validator(mode="after")
     def validate_options(self) -> "ItemCreate":
@@ -167,6 +183,8 @@ class ItemUpdate(BaseModel):
     sort_order: int | None = None
     image_asset_id: uuid.UUID | None = None
     requires_preparation: bool | None = None
+    # Explicit null clears the override (see KitchenTicketMode above); omitted = unchanged.
+    kitchen_ticket_mode: KitchenTicketMode | None = None
 
     @model_validator(mode="after")
     def validate_options(self) -> "ItemUpdate":
@@ -199,6 +217,9 @@ class ItemResponse(BaseModel):
     sort_order: int
     image_url: str | None
     requires_preparation: bool = True
+    # null = no override (inherit the category's, then the business's mode). The till reads it from this list
+    # (and from its offline copy of it) to resolve each order line's kitchen ticket mode. Additive.
+    kitchen_ticket_mode: str | None = None
     model_config = {"from_attributes": True}
 
 
