@@ -218,6 +218,9 @@ _EXPECTED_FIXED_SCOPE_ROUTES: dict[str, str] = {
     "backend.app.api.v1.routes_online_ordering.storefront_menu": "online_menu",
     "backend.app.api.v1.routes_online_ordering.submit_order": "online_order_ip",
     "backend.app.api.v1.routes_online_ordering.track_order": "online_track",
+    # 2026-12-16, multi-location: custom-domain resolution (one shared bucket
+    # however many ?domain= values a client tries).
+    "backend.app.api.v1.routes_online_ordering.resolve_domain": "online_resolve",
 }
 
 

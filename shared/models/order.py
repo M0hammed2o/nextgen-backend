@@ -55,6 +55,13 @@ class Order(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         String(32), default="PICKUP", nullable=False,
         comment="PICKUP / DELIVERY / DINE_IN"
     )
+    # Location the order was placed for (migration 0058b). NULL for every
+    # order not placed for a specific location (all channels except online
+    # ordering at a multi-location business).
+    location_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("business_locations.id", ondelete="SET NULL"),
+        nullable=True, index=True,
+    )
     source: Mapped[str] = mapped_column(
         String(32), default="WHATSAPP", nullable=False,
         comment="WHATSAPP / MANUAL / ADMIN"
@@ -357,3 +364,29 @@ class OrderEvent(Base, UUIDPrimaryKeyMixin):
 
     # ── Relationships ────────────────────────────────────────────────────
     order = relationship("Order", back_populates="events")
+
+
+# Read-only display name of the order's location, loaded in the same SELECT
+# (no extra round trip, no lazy load under asyncio). NULL when location_id is.
+from sqlalchemy import select as _select  # noqa: E402
+from sqlalchemy.orm import column_property as _column_property  # noqa: E402
+
+from shared.models.location import BusinessLocation as _BusinessLocation  # noqa: E402
+
+Order.location_name = _column_property(
+    _select(_BusinessLocation.name)
+    .where(_BusinessLocation.id == Order.location_id)
+    .correlate_except(_BusinessLocation)
+    .scalar_subquery()
+)
+
+
+def _loaded(self, key):
+    """Value only if already loaded; never triggers a (sync) lazy load."""
+    return self.__dict__.get(key)
+
+
+# Schemas read these instead of the raw attributes, so serialising an Order
+# that was just flushed (location_name not loaded yet) can never do IO.
+Order.safe_location_id = property(lambda self: _loaded(self, "location_id"))
+Order.safe_location_name = property(lambda self: _loaded(self, "location_name"))

@@ -4,6 +4,13 @@ Public surface (no auth), all under /v1/online:
   GET  /online/{slug}/menu        branded menu of one tenant
   POST /online/{slug}/orders      guest checkout (idempotent)
   GET  /online/track/{token}      order tracking by unguessable token
+  GET  /online/resolve?domain=    verified custom domain -> storefront slug (+ locations)
+
+Locations (migration 0058b): a business may have several active locations
+sharing one catalogue. Then the menu takes ?location=<slug>, and an order
+MUST name a location_slug that belongs to that same business, is active,
+online-enabled, not paused and open; the order is written with that
+location_id and is never re-routed to another location.
 
 Manager surface (JWT, owner/manager), under /v1/business/online-ordering:
   GET/PATCH /settings, GET /qr.svg, GET /qr.png, GET /summary
@@ -48,6 +55,7 @@ from backend.app.pos.pricing import POSAddOnSelection, POSItemInput, resolve_pos
 from shared.enums import AuditScope, OrderSource, OrderStatus
 from shared.models.audit import AuditEvent
 from shared.models.business import Business
+from shared.models.location import BusinessDomain, BusinessLocation
 from shared.models.menu import MenuAddOn, MenuCategory, MenuItem
 from shared.models.online_ordering import OnlineOrder
 from shared.models.order import Order, OrderEvent, OrderItem
@@ -79,6 +87,7 @@ TRACK_IP_LIMIT = "120/minute"
 PAYMENT_METHODS = ("CASH", "CARD")
 DAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$")
+HOST_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
 INT32_MAX = 2_147_483_647
 
@@ -153,7 +162,28 @@ class PublicCategory(BaseModel):
 
 class StorefrontStatus(BaseModel):
     accepting_orders: bool
-    reason: Literal["OPEN", "PAUSED", "CLOSED"]
+    reason: Literal["OPEN", "PAUSED", "CLOSED", "UNAVAILABLE", "CHOOSE_LOCATION"]
+
+
+class LocationOut(BaseModel):
+    slug: str
+    name: str
+    address_label: str | None
+    prep_minutes: int
+    hours: dict | None
+    status: StorefrontStatus
+
+
+class LocationBrief(BaseModel):
+    slug: str
+    name: str
+    address_label: str | None
+
+
+class ResolveOut(BaseModel):
+    slug: str
+    name: str
+    locations: list[LocationOut]
 
 
 class StorefrontOut(BaseModel):
@@ -171,6 +201,10 @@ class StorefrontOut(BaseModel):
     vat_added_rate_bps: int
     status: StorefrontStatus
     hours: dict | None
+    # Active locations of a multi-location business ([] for a single-site
+    # business), and the one selected with ?location=, if any.
+    locations: list[LocationOut] = []
+    location: LocationOut | None = None
     categories: list[PublicCategory]
     items: list[PublicItem]
 
@@ -204,6 +238,8 @@ class OrderIn(BaseModel):
     customer_name: str = Field(min_length=1, max_length=60)
     customer_phone: str | None = Field(default=None, max_length=20)
     payment_method: Literal["CASH", "CARD"]
+    # Required when the business has locations; must belong to this business.
+    location_slug: str | None = Field(default=None, max_length=48, pattern=r"^[a-z0-9-]+$")
     items: list[LineIn] = Field(min_length=1, max_length=30)
     special_instructions: str | None = Field(default=None, max_length=300)
     # Total the customer was shown. If the server's price differs (menu
@@ -246,6 +282,7 @@ class OrderOut(BaseModel):
     payment_method: str
     total_cents: int
     currency: str
+    location: LocationBrief | None = None
     replayed: bool = False
 
 
@@ -274,6 +311,7 @@ class TrackingOut(BaseModel):
     estimated_ready_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    location: LocationBrief | None = None
     items: list[TrackingItem]
 
 
@@ -346,6 +384,63 @@ def _status(business: Business) -> StorefrontStatus:
     return StorefrontStatus(accepting_orders=True, reason="OPEN")
 
 
+def _location_status(business: Business, loc: BusinessLocation) -> StorefrontStatus:
+    """A location is only as open as its business (a business-level pause
+    pauses every location), then its own switch, pause and hours."""
+    if business.online_ordering_paused or loc.online_paused:
+        return StorefrontStatus(accepting_orders=False, reason="PAUSED")
+    if not loc.online_enabled:
+        return StorefrontStatus(accepting_orders=False, reason="UNAVAILABLE")
+    hours = loc.hours if loc.hours is not None else _hours(business)
+    try:
+        open_now = is_business_open(hours or {}, business.timezone)
+    except Exception:  # fail closed
+        logger.warning("online ordering: unreadable hours for location %s", loc.id)
+        open_now = False
+    if not open_now:
+        return StorefrontStatus(accepting_orders=False, reason="CLOSED")
+    return StorefrontStatus(accepting_orders=True, reason="OPEN")
+
+
+def _location_out(business: Business, loc: BusinessLocation) -> LocationOut:
+    return LocationOut(
+        slug=loc.slug, name=loc.name, address_label=loc.address_label,
+        prep_minutes=loc.prep_minutes or business.online_ordering_prep_minutes,
+        hours=loc.hours if loc.hours is not None else _hours(business),
+        status=_location_status(business, loc),
+    )
+
+
+async def _active_locations(db: AsyncSession, business_id: uuid.UUID) -> list[BusinessLocation]:
+    return list((await db.execute(select(BusinessLocation).where(
+        BusinessLocation.business_id == business_id, BusinessLocation.is_active.is_(True),
+    ).order_by(BusinessLocation.sort_order, BusinessLocation.name))).scalars().all())
+
+
+def _pick_location(locs: list[BusinessLocation], slug: str | None) -> BusinessLocation | None:
+    """The location with that slug among THIS business's active locations
+    (the list was loaded by business_id). Unknown / other tenant's -> 404."""
+    if slug is None:
+        return None
+    for loc in locs:
+        if loc.slug == slug:
+            return loc
+    raise AppError("LOCATION_NOT_FOUND", "This location is not available", 404)
+
+
+def normalise_host(raw: str | None) -> str | None:
+    """'https://WWW.Aicha.Africa:443/x' -> 'www.aicha.africa'; None if not a hostname."""
+    if not raw:
+        return None
+    h = raw.strip().lower()
+    if "://" in h:
+        h = h.split("://", 1)[1]
+    h = h.split("/", 1)[0].split("?", 1)[0].split("@")[-1]
+    h = h.rsplit(":", 1)[0] if h.count(":") == 1 else h
+    h = h.rstrip(".")
+    return h if HOST_RE.fullmatch(h) else None
+
+
 def _public_url(slug: str) -> str:
     return f"{settings.ONLINE_ORDERING_PUBLIC_BASE_URL.rstrip('/')}/{slug}"
 
@@ -393,7 +488,20 @@ def _request_hash(body: OrderIn) -> str:
     return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _order_out(order: Order, online: OnlineOrder, *, replayed: bool = False) -> OrderOut:
+def _brief(loc: BusinessLocation | None) -> LocationBrief | None:
+    return LocationBrief(slug=loc.slug, name=loc.name, address_label=loc.address_label) if loc else None
+
+
+async def _order_location(db: AsyncSession, order: Order) -> BusinessLocation | None:
+    if order.location_id is None:
+        return None
+    return (await db.execute(select(BusinessLocation).where(
+        BusinessLocation.id == order.location_id, BusinessLocation.business_id == order.business_id,
+    ))).scalar_one_or_none()
+
+
+def _order_out(order: Order, online: OnlineOrder, *, replayed: bool = False,
+               location: LocationBrief | None = None) -> OrderOut:
     return OrderOut(
         order_number=order.order_number,
         tracking_token=online.tracking_token,
@@ -403,6 +511,7 @@ def _order_out(order: Order, online: OnlineOrder, *, replayed: bool = False) -> 
         payment_method=order.payment_method or "",
         total_cents=order.total_cents,
         currency=order.currency,
+        location=location,
         replayed=replayed,
     )
 
@@ -418,7 +527,7 @@ async def _replay(db: AsyncSession, business_id: uuid.UUID, key: str, request_ha
     order = (await db.execute(select(Order).where(
         Order.id == online.order_id, Order.business_id == business_id,
     ))).scalar_one()
-    return _order_out(order, online, replayed=True)
+    return _order_out(order, online, replayed=True, location=_brief(await _order_location(db, order)))
 
 
 async def _price(db: AsyncSession, business: Business, lines: list[LineIn]):
@@ -481,8 +590,14 @@ async def _check_lines_public(db: AsyncSession, business_id: uuid.UUID, lines: l
 
 @public_router.get("/{slug}/menu", response_model=StorefrontOut)
 @limiter.shared_limit(MENU_IP_LIMIT, scope="online_menu")
-async def storefront_menu(slug: str, request: Request, db: AsyncSession = Depends(get_db)):
+async def storefront_menu(
+    slug: str, request: Request,
+    location: str | None = Query(default=None, max_length=48),
+    db: AsyncSession = Depends(get_db),
+):
     business = await _storefront_business(db, slug)
+    locs = await _active_locations(db, business.id)
+    selected = _pick_location(locs, location)
     cats = (await db.execute(select(MenuCategory).where(
         MenuCategory.business_id == business.id, MenuCategory.is_active.is_(True),
     ).order_by(MenuCategory.sort_order, MenuCategory.name))).scalars().all()
@@ -515,12 +630,17 @@ async def storefront_menu(slug: str, request: Request, db: AsyncSession = Depend
         primary_colour=business.brand_primary_colour,
         accent_colour=business.brand_accent_colour,
         currency=business.currency,
-        prep_minutes=business.online_ordering_prep_minutes,
+        prep_minutes=(selected.prep_minutes or business.online_ordering_prep_minutes)
+        if selected else business.online_ordering_prep_minutes,
         payment_methods=[m for m in (business.online_ordering_payment_methods or []) if m in PAYMENT_METHODS],
         vat_added_rate_bps=(business.vat_rate_basis_points or 0)
         if business.vat_registered and not business.vat_inclusive_pricing else 0,
-        status=_status(business),
-        hours=_hours(business),
+        status=_location_status(business, selected) if selected else (
+            StorefrontStatus(accepting_orders=False, reason="CHOOSE_LOCATION") if locs and not
+            business.online_ordering_paused else _status(business)),
+        hours=_location_out(business, selected).hours if selected else _hours(business),
+        locations=[_location_out(business, loc) for loc in locs],
+        location=_location_out(business, selected) if selected else None,
         categories=[PublicCategory(id=c.id, name=c.name, description=c.description) for c in cats],
         items=public_items,
     )
@@ -539,8 +659,13 @@ async def submit_order(slug: str, request: Request, body: OrderIn, db: AsyncSess
     if replayed is not None:
         return replayed
 
+    locs = await _active_locations(db, business.id)
+    if locs and body.location_slug is None:
+        raise AppError("LOCATION_REQUIRED", "Please choose where you will collect your order", 422)
+    location = _pick_location(locs, body.location_slug)
+
     _charge_tenant_limit(business_id)
-    status = _status(business)
+    status = _location_status(business, location) if location else _status(business)
     if not status.accepting_orders:
         raise AppError("STORE_NOT_ACCEPTING_ORDERS", "This store is not taking online orders right now", 409,
                        {"reason": status.reason})
@@ -577,6 +702,7 @@ async def submit_order(slug: str, request: Request, body: OrderIn, db: AsyncSess
         payment_required=False,
         order_mode="PICKUP",
         source=OrderSource.WEB.value,
+        location_id=location.id if location else None,
         subtotal_cents=subtotal,
         delivery_fee_cents=0,
         discount_cents=0,
@@ -587,7 +713,9 @@ async def submit_order(slug: str, request: Request, body: OrderIn, db: AsyncSess
         phone_number=body.customer_phone,
         special_instructions=body.special_instructions,
         confirmed_at=now,
-        estimated_ready_at=now + timedelta(minutes=business.online_ordering_prep_minutes),
+        estimated_ready_at=now + timedelta(
+            minutes=(location.prep_minutes if location and location.prep_minutes else
+                     business.online_ordering_prep_minutes)),
         idempotency_key=f"web:{body.idempotency_key}",
     )
     try:
@@ -653,10 +781,44 @@ async def submit_order(slug: str, request: Request, body: OrderIn, db: AsyncSess
             "type": "new_order", "order_id": str(order_id), "order_number": order.order_number,
             "status": order.status, "source": OrderSource.WEB.value, "total_cents": order.total_cents,
             "created_at": order.created_at.isoformat(),
+            "location_id": str(location.id) if location else None,
         }))
     except Exception:
         logger.warning("Could not publish realtime event for web order %s", order_id)
-    return _order_out(order, online)
+    return _order_out(order, online, location=_brief(location))
+
+
+@public_router.get("/resolve", response_model=ResolveOut)
+@limiter.shared_limit(MENU_IP_LIMIT, scope="online_resolve")
+async def resolve_domain(
+    request: Request, response: Response,
+    domain: str | None = Query(default=None, max_length=300),
+    db: AsyncSession = Depends(get_db),
+):
+    """Custom domain -> storefront. The tenant is decided here, server-side,
+    from a VERIFIED business_domains row only: `domain` (the SPA sends its
+    own window.location.hostname), else the request's Origin header. A
+    'www.' prefix falls back to the bare domain. Unknown, unverified, or a
+    business with online ordering off -> the same 404."""
+    response.headers["Cache-Control"] = "public, max-age=60"
+    host = normalise_host(domain) or normalise_host(request.headers.get("origin"))
+    if host is None:
+        raise AppError("STOREFRONT_NOT_FOUND", "This store is not available", 404)
+    candidates = [host] + ([host[4:]] if host.startswith("www.") else [])
+    row = None
+    for h in candidates:
+        row = (await db.execute(select(Business).join(
+            BusinessDomain, BusinessDomain.business_id == Business.id).where(
+            BusinessDomain.hostname == h, BusinessDomain.verified.is_(True),
+            Business.is_active.is_(True), Business.online_ordering_enabled.is_(True),
+        ))).scalar_one_or_none()
+        if row is not None:
+            break
+    if row is None:
+        raise AppError("STOREFRONT_NOT_FOUND", "This store is not available", 404)
+    locs = await _active_locations(db, row.id)
+    return ResolveOut(slug=row.slug, name=row.brand_display_name or row.name,
+                      locations=[_location_out(row, loc) for loc in locs])
 
 
 @public_router.get("/track/{token}", response_model=TrackingOut)
@@ -703,6 +865,7 @@ async def track_order(token: str, request: Request, response: Response, db: Asyn
         estimated_ready_at=order.estimated_ready_at,
         created_at=order.created_at,
         updated_at=order.updated_at,
+        location=_brief(await _order_location(db, order)),
         items=items,
     )
 

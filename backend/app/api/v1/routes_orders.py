@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, Field, model_validator
+from pydantic import AliasChoices, BaseModel, Field, model_validator
 from sqlalchemy import select, func, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -96,6 +96,12 @@ class OrderResponse(BaseModel):
     order_mode: str
     table_number: str | None = None
     source: str
+    # Location the order is for (online orders at a multi-location business,
+    # migration 0058b). Read through Order.safe_* so serialising never lazy-loads.
+    location_id: uuid.UUID | None = Field(
+        default=None, validation_alias=AliasChoices("safe_location_id", "location_id"))
+    location_name: str | None = Field(
+        default=None, validation_alias=AliasChoices("safe_location_name", "location_name"))
     cash_tendered_cents: int | None = None
     change_due_cents: int | None = None
     till_session_id: uuid.UUID | None = None
