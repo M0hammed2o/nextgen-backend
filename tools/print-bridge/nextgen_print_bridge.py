@@ -44,9 +44,11 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 DEFAULT_PORT = 9107
 LOOPBACK = "127.0.0.1"
 MAX_BODY_BYTES = 2 * 1024 * 1024  # a receipt is a few KB; this is generous
@@ -187,7 +189,70 @@ def dispatch(payload: bytes, printer: dict) -> str:
 
 # ── ESC/POS the bridge itself can emit ───────────────────────────────────────
 
-DRAWER_KICK = b"\x1b\x70\x00\x32\xfa"  # pin 2, 50 ms on / 250 ms off
+DRAWER_KICK = b"\x1b\x70\x00\x32\xfa"  # legacy default: pin 2, 100 ms on / 500 ms off
+
+
+def drawer_pulse(pin: int = 2, on_time: int = 0x19, off_time: int = 0xFA) -> bytes:
+    """ESC p m t1 t2. m=0 drives connector pin 2, m=1 pin 5; t1/t2 in 2 ms units.
+
+    pin 2, 0x19, 0xFA -> 1B 70 00 19 FA. Anything out of range is refused
+    rather than clamped, so a bad request never produces a surprise pulse.
+    """
+    if pin not in (2, 5):
+        raise ValueError("pin must be 2 or 5")
+    for v in (on_time, off_time):
+        if not isinstance(v, int) or isinstance(v, bool) or not 0 <= v <= 255:
+            raise ValueError("on_time/off_time must be integers 0..255")
+    return bytes([0x1B, 0x70, 0x00 if pin == 2 else 0x01, on_time, off_time])
+
+
+class JobRegistry:
+    """Drops a repeated job_id (print retry, reconnect, two tabs, a lost HTTP
+    response replayed by the till). Claimed before sending, released if the
+    send fails so a deliberate retry can still go through. Entries live 24 h.
+    Optionally persisted to `journal_path` so a bridge restart keeps them."""
+
+    TTL_SECONDS = 24 * 60 * 60
+
+    def __init__(self, journal_path: str | None = None, clock=time.time):
+        self._lock = threading.Lock()
+        self._done: dict[str, float] = {}
+        self._inflight: set[str] = set()
+        self._path = journal_path or None
+        self._clock = clock
+        if self._path and os.path.exists(self._path):
+            try:
+                with open(self._path, encoding="utf-8") as fh:
+                    self._done = {k: float(v) for k, v in json.load(fh).items()}
+            except Exception:  # corrupt journal: start empty, never crash
+                self._done = {}
+
+    def _prune(self) -> None:
+        now = self._clock()
+        self._done = {k: t for k, t in self._done.items() if now - t < self.TTL_SECONDS}
+
+    def claim(self, job_id: str) -> bool:
+        with self._lock:
+            self._prune()
+            if job_id in self._done or job_id in self._inflight:
+                return False
+            self._inflight.add(job_id)
+            return True
+
+    def complete(self, job_id: str) -> None:
+        with self._lock:
+            self._inflight.discard(job_id)
+            self._done[job_id] = self._clock()
+            if self._path:
+                try:
+                    with open(self._path, "w", encoding="utf-8") as fh:
+                        json.dump(self._done, fh)
+                except OSError:
+                    log.warning("could not write job journal %s", self._path)
+
+    def release(self, job_id: str) -> None:
+        with self._lock:
+            self._inflight.discard(job_id)
 
 
 # ── HTTP ─────────────────────────────────────────────────────────────────────
@@ -195,6 +260,7 @@ DRAWER_KICK = b"\x1b\x70\x00\x32\xfa"  # pin 2, 50 ms on / 250 ms off
 class Handler(BaseHTTPRequestHandler):
     server_version = f"NextGenPrintBridge/{VERSION}"
     config: dict = {}
+    jobs: JobRegistry = JobRegistry()
 
     def log_message(self, fmt, *args):  # noqa: A003
         log.info("%s - %s", self.address_string(), fmt % args)
@@ -293,8 +359,27 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
 
+        job_id = body.get("job_id")
+        if job_id is not None and (not isinstance(job_id, str) or not 1 <= len(job_id) <= 200):
+            self._json(400, {"error": "bad_request", "message": "job_id must be a string of 1..200 characters"})
+            return
+
         if route == "/drawer":
-            payload = DRAWER_KICK
+            caps = printer.get("capabilities") or {}
+            if not caps.get("supports_drawer"):
+                # Never send a pulse to a printer not declared to have a drawer port.
+                self._json(409, {"error": "drawer_not_supported",
+                                 "message": f"Printer profile {profile!r} has no cash drawer (supports_drawer is false)"})
+                return
+            try:
+                payload = drawer_pulse(
+                    int(body.get("pin", printer.get("drawer_pin", 2))),
+                    body.get("on_time", 0x19),
+                    body.get("off_time", 0xFA),
+                )
+            except (TypeError, ValueError) as exc:
+                self._json(400, {"error": "bad_request", "message": str(exc)})
+                return
         else:
             encoded = body.get("data_base64")
             if not encoded:
@@ -308,9 +393,15 @@ class Handler(BaseHTTPRequestHandler):
             copies = max(1, min(int(body.get("copies") or 1), 5))
             payload = payload * copies
 
+        if job_id is not None and not self.jobs.claim(job_id):
+            self._json(200, {"status": "duplicate", "profile": profile, "job_id": job_id})
+            return
+
         try:
             detail = dispatch(payload, printer)
         except Exception as exc:
+            if job_id is not None:
+                self.jobs.release(job_id)
             # A print failure must be reported clearly and NEVER retried
             # automatically — the sale is already saved server-side, and the
             # cashier decides whether to reprint.
@@ -323,6 +414,8 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
 
+        if job_id is not None:
+            self.jobs.complete(job_id)
         self._json(200, {"status": "printed", "profile": profile, "transport": detail,
                          "bytes": len(payload)})
 
@@ -343,6 +436,7 @@ def main() -> int:
     port = args.port or int(config.get("port") or DEFAULT_PORT)
 
     Handler.config = config
+    Handler.jobs = JobRegistry(config.get("job_journal_path") or None)
     server = ThreadingHTTPServer((LOOPBACK, port), Handler)
 
     log.info("NextGen print bridge %s", VERSION)

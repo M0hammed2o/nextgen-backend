@@ -126,8 +126,21 @@ Browser POS ──HTTPS──> NextGen API        (fetches ESC/POS bytes)
 | Method | Path      | Auth   | Purpose |
 |--------|-----------|--------|---------|
 | GET    | `/health` | none   | Is the bridge up, and which profiles exist |
-| POST   | `/print`  | bearer | `{profile, data_base64, copies}` |
-| POST   | `/drawer` | bearer | `{profile}` — drawer kick only |
+| POST   | `/print`  | bearer | `{job_id?, profile, data_base64, copies}` |
+| POST   | `/drawer` | bearer | `{job_id?, profile, pin?, on_time?, off_time?}` — drawer pulse only |
+
+Since 1.1.0 (2026-12-16):
+- **`job_id` dedupe.** A repeated `job_id` (till retry, reconnect, two tabs,
+  a lost response) answers `{"status": "duplicate"}` and sends nothing. The
+  id is released if the send fails, so a retry still works. Ids live 24 h;
+  set `"job_journal_path"` in the config to keep them across a restart.
+- **`/drawer` builds `ESC p m t1 t2` itself** from `pin` (2 or 5; default
+  the printer's `drawer_pin`, else 2) and `on_time`/`off_time` (0..255, 2 ms
+  units; default 0x19/0xFA, i.e. `1B 70 00 19 FA`). It never forwards
+  arbitrary bytes, and answers **409 `drawer_not_supported`** unless that
+  printer's `capabilities.supports_drawer` is true.
+- The staff till's printer test screen (`/printer-test`) talks to this
+  bridge; see the client kit's HARDWARE_SETUP_GUIDE.md.
 
 `/health` is deliberately unauthenticated and returns no secrets, so the PWA
 can detect the bridge and decide whether to offer bridge printing.
