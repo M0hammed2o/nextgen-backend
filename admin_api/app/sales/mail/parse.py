@@ -52,6 +52,9 @@ class ParsedEmail:
     auto_reply: bool = False
     list_mail: bool = False
     bounce: Bounce | None = None
+    # DMARC pass recorded by OUR receiving server. Only the topmost Authentication-Results header counts: the receiving
+    # MTA prepends it, so anything below it was supplied by the sender and is ignored.
+    sender_authenticated: bool = False
 
 
 def _ids(value: str | None) -> list[str]:
@@ -138,6 +141,14 @@ def _bounce(msg: EmailMessage, from_addr: str | None) -> Bounce | None:
                   recipient=(rcpt or "").strip("<>").lower() or None, original_message_id=orig)
 
 
+_DMARC_PASS = re.compile(r"(?:^|[;\s])dmarc=pass\b", re.IGNORECASE)
+
+
+def _dmarc_pass(msg) -> bool:
+    headers = msg.get_all("Authentication-Results") or []
+    return bool(headers) and bool(_DMARC_PASS.search(str(headers[0])[:2000]))
+
+
 def parse(raw: bytes, *, now: datetime | None = None) -> ParsedEmail:
     too_big = len(raw) > MAX_RAW
     if too_big:
@@ -176,4 +187,5 @@ def parse(raw: bytes, *, now: datetime | None = None) -> ParsedEmail:
         auto_reply=auto,
         list_mail=bool(msg.get("List-Id") or msg.get("List-Unsubscribe")),
         bounce=_bounce(msg, from_addr),
+        sender_authenticated=_dmarc_pass(msg),
     )

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import types
+import asyncio
 import uuid
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -115,7 +116,9 @@ async def test_unsubscribe_uses_the_shared_list_and_blocks_later_mail(db, clean)
     box.deliver(mail("Interested in your POS"))
     await engine.run_cycle(db, st, box, out, NOW)
     [draft] = await outbox(db, kind="REPLY")
-    box.deliver(mail("unsubscribe", subject="unsubscribe"))
+    # A new conversation, so it must be sender-authenticated by our server (DMARC pass) to act automatically.
+    box.deliver(mail("unsubscribe", subject="unsubscribe",
+                     Authentication_Results="spf.migadu.com; dkim=pass header.d=example.co.za; dmarc=pass header.from=example.co.za"))
     r = await engine.run_cycle(db, st, box, out, NOW)
     assert r["received"] == {"unsubscribe": 1}
     sup = (await db.execute(select(SalesSuppression))).scalar_one()
@@ -420,3 +423,77 @@ async def test_mail_claiming_to_be_from_mia_is_escalated_not_dropped(db, clean):
     box.deliver(mail("Interested in POS", frm="Mia <mia@nextgenintelligence.co.za>"))
     r = await engine.run_cycle(db, settings(MIA_DAILY_SUMMARY_HOUR=23), box, SimulatedSender(), NOW)
     assert r["received"] == {"escalated": 1}
+
+
+
+# ── BUG-0299 L1: an unsubscribe that cannot be tied to the sender is reviewed, never silently applied or dropped ──
+
+def _two_auth_headers(body):
+    """Topmost header (our server) says fail; a forged 'pass' header from the sender sits below it."""
+    m = EmailMessage()
+    m["Authentication-Results"] = "spf.migadu.com; dmarc=fail header.from=example.co.za"
+    m["Authentication-Results"] = "attacker.example; dmarc=pass header.from=example.co.za"
+    m["From"], m["To"], m["Subject"] = "Thandi Nkosi <thandi@example.co.za>", "mia@nextgenintelligence.co.za", "unsubscribe"
+    m["Message-ID"] = f"<{uuid.uuid4()}@example.co.za>"
+    m.set_content(body)
+    return m.as_bytes()
+
+
+@pytest.mark.parametrize("raw", [lambda: mail("unsubscribe", subject="unsubscribe"),
+                                 lambda: _two_auth_headers("unsubscribe")], ids=["no-auth", "forged-lower-header"])
+async def test_unverified_unsubscribe_is_escalated_and_confirmed_by_a_person(db, clean, raw):
+    import types as _t
+    from admin_api.app.api.v1 import routes_mia_mail
+    box, out, st = SimulatedMailbox(), SimulatedSender(), settings(MIA_DAILY_SUMMARY_HOUR=23)
+    box.deliver(raw())
+    r = await engine.run_cycle(db, st, box, out, NOW)
+    assert r["received"] == {"unsubscribe_review": 1}
+    assert (await db.execute(select(SalesSuppression))).scalars().first() is None          # not applied on an unverified claim
+    th = (await db.execute(select(MiaEmailThread))).scalar_one()
+    assert th.status == "ESCALATED" and "unsubscribe" in th.escalation_reason.lower()
+    assert any(m["To"] == "info@nextgenintelligence.co.za" for m in out.sent)              # a person is told: not ignored
+    await routes_mia_mail.confirm_unsubscribe(th.id, user=_t.SimpleNamespace(user_id=None), db=db)
+    sup = (await db.execute(select(SalesSuppression))).scalar_one()
+    assert sup.email_hash == identity.email_hash("thandi@example.co.za")
+    await db.refresh(th)
+    assert th.status == "SUPPRESSED"
+
+
+# ── BUG-0299 L6: an interrupted send is never repeated automatically (at-most-once for customer mail) ───────────
+
+class _AcceptThenCrash:
+    """The mail server accepts the message, then the worker dies before the outcome is recorded."""
+    simulated = True
+
+    def __init__(self):
+        self.sent = []
+
+    async def send(self, msg):
+        self.sent.append(msg)
+        raise asyncio.CancelledError()
+
+
+async def test_interrupted_send_is_not_resent_and_needs_a_person_to_requeue(db, clean):
+    import types as _t
+    from admin_api.app.api.v1 import routes_mia_mail
+    st = settings(MIA_DAILY_SUMMARY_HOUR=23)
+    row = engine.queue(db, st, kind="REPLY", to="thandi@example.co.za", subject="Re: hi", body="Hi, I'm Mia, an AI assistant.",
+                       thread=None, requires_approval=False, due=NOW, simulated=True)
+    await db.commit()
+    crash = _AcceptThenCrash()
+    with pytest.raises(asyncio.CancelledError):
+        await engine.send_due(db, st, crash, NOW)
+    await db.rollback()
+    assert len(crash.sent) == 1
+    later, out = NOW + engine.LEASE + timedelta(minutes=1), SimulatedSender()
+    await engine.send_due(db, st, out, later)
+    await db.refresh(row)
+    assert out.sent == [] and row.status == "FAILED" and row.last_error == engine.UNCERTAIN     # not re-sent
+    with pytest.raises(AppError) as e:
+        await routes_mia_mail.requeue(row.id, routes_mia_mail.RequeueBody(), user=_t.SimpleNamespace(user_id=None), db=db)
+    assert e.value.code == "CHECK_SENT_FOLDER"
+    await routes_mia_mail.requeue(row.id, routes_mia_mail.RequeueBody(checked_sent_folder=True), user=_t.SimpleNamespace(user_id=None), db=db)
+    from shared.utils.time import utc_now
+    await engine.send_due(db, st, out, max(later, utc_now()) + timedelta(seconds=1))      # requeue is due "now" (wall clock)
+    await db.refresh(row)
+    assert row.status == "SENT" and len(out.sent) == 1 and row.last_error is None

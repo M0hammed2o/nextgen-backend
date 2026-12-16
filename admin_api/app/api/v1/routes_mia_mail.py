@@ -129,6 +129,25 @@ async def approve(outbox_id: uuid.UUID, body: ApproveBody, user: AuthUser = Depe
     return _outbox_out(o, decrypt=False)
 
 
+class RequeueBody(BaseModel):
+    checked_sent_folder: bool = False      # the person confirmed the e-mail is NOT in Mia's Sent folder
+
+
+@router.post("/outbox/{outbox_id}/requeue")
+async def requeue(outbox_id: uuid.UUID, body: RequeueBody, user: AuthUser = Depends(sales_admin), db: AsyncSession = Depends(get_db)):
+    """Re-send a FAILED e-mail. When its delivery is uncertain (interrupted send), only after a person has checked that
+    it is not already in the Sent folder. Every send-time check (suppression, pause, campaign final check) runs again."""
+    o = await _outbox(db, outbox_id)
+    if o.status != "FAILED":
+        raise AppError("NOT_FAILED", "Only a failed message can be re-queued", 409)
+    if o.last_error == engine.UNCERTAIN and not body.checked_sent_folder:
+        raise AppError("CHECK_SENT_FOLDER", "This e-mail may already have been delivered: check the Sent folder first", 422)
+    o.status, o.last_error, o.attempts, o.next_attempt_at = "APPROVED", None, 0, utc_now()
+    audit(db, user.user_id, "mail.requeued", "mia_email_outbox", o.id, {"kind": o.kind, "checked_sent_folder": body.checked_sent_folder})
+    await db.commit()
+    return _outbox_out(o, decrypt=False)
+
+
 @router.post("/outbox/{outbox_id}/cancel")
 async def cancel(outbox_id: uuid.UUID, user: AuthUser = Depends(sales_admin), db: AsyncSession = Depends(get_db)):
     o = await _outbox(db, outbox_id)
@@ -152,6 +171,25 @@ async def set_thread_status(thread_id: uuid.UUID, body: ThreadStatusBody, user: 
     if body.status == "ESCALATED":
         t.escalation_reason = (body.reason or "escalated by an administrator")[:300]
     audit(db, user.user_id, "mail.thread_status", "mia_email_thread", t.id, {"status": body.status})
+    await db.commit()
+    return _thread_out(t, decrypt=False)
+
+
+@router.post("/threads/{thread_id}/confirm-unsubscribe")
+async def confirm_unsubscribe(thread_id: uuid.UUID, user: AuthUser = Depends(sales_admin), db: AsyncSession = Depends(get_db)):
+    """A person confirms an opt-out Mia could not verify (no conversation tie, no DMARC pass)."""
+    from admin_api.app.sales import service
+    t = (await db.execute(select(MiaEmailThread).where(MiaEmailThread.id == thread_id).with_for_update())).scalar_one_or_none()
+    if t is None:
+        raise NotFoundError("Thread not found")
+    addr = identity.dec(t.counterpart_email_enc)
+    if not addr:
+        raise AppError("NO_ADDRESS", "This conversation has no sender address", 409)
+    await service.add_suppression(db, phone=None, email=addr, reason="OPT_OUT_REQUEST", note="email request (confirmed by admin)",
+                                  actor=user.user_id)
+    await engine._cancel_queued(db, to_hash=engine._hash(addr), why="unsubscribed")
+    t.status = "SUPPRESSED"
+    audit(db, user.user_id, "mail.unsubscribe_confirmed", "mia_email_thread", t.id, {})
     await db.commit()
     return _thread_out(t, decrypt=False)
 

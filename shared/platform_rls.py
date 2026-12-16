@@ -26,6 +26,8 @@ before-apply snapshot, and never re-opens the migration-hardened tables. `--rls-
 """
 from __future__ import annotations
 
+import re
+
 API_ROLES = ("anon", "authenticated")
 # Supabase-managed roles that never serve application traffic through PostgREST.
 INTERNAL_ROLES = ("postgres", "supabase_admin", "supabase_auth_admin", "supabase_storage_admin",
@@ -286,38 +288,99 @@ def _tuples(snap: dict, key: str) -> set[tuple]:
     return {tuple(x) for x in snap.get(key) or []}
 
 
+_PRIVS = {"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "USAGE", "EXECUTE", "CREATE",
+          "MAINTAIN"}
+_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]{0,62}$")
+_FN_SIG = re.compile(r"^(public\.)?[A-Za-z_][A-Za-z0-9_$]{0,62}\([A-Za-z0-9_ ,.\[\]\"]{0,500}\)$")
+
+
+class ManifestError(ValueError):
+    """A rollback manifest entry that is not one of the shapes `apply` writes. Nothing is executed."""
+
+
+def _ident(v, what: str) -> str:
+    if not isinstance(v, str) or not v or len(v) > 63 or "\x00" in v:
+        raise ManifestError(f"bad {what}: {v!r}")
+    return _q(v)
+
+
+def _role(v) -> str:
+    if v == "PUBLIC":
+        return "PUBLIC"
+    if not isinstance(v, str) or not _NAME.match(v):
+        raise ManifestError(f"bad grantee: {v!r}")
+    return _q(v)
+
+
+def _priv(v) -> str:
+    if v not in _PRIVS:
+        raise ManifestError(f"bad privilege: {v!r}")
+    return v
+
+
+def restore_sql(ch: dict) -> str:
+    """The restoring statement for one change, rebuilt ONLY from its validated structured fields (never from free text
+    in the manifest), so an edited manifest cannot smuggle arbitrary SQL into a privileged rollback."""
+    t = ch.get("type")
+    opt = " WITH GRANT OPTION" if ch.get("grantable") is True else ""
+    if t == "rel":
+        if ch.get("relkind") not in _OBJ:
+            raise ManifestError(f"bad relkind: {ch.get('relkind')!r}")
+        return f"GRANT {_priv(ch.get('privilege'))} ON {_OBJ[ch['relkind']]} public.{_ident(ch.get('object'), 'object')} TO {_role(ch.get('grantee'))}{opt}"
+    if t == "col":
+        return (f"GRANT {_priv(ch.get('privilege'))} ({_ident(ch.get('column'), 'column')}) ON TABLE public.{_ident(ch.get('object'), 'object')} "
+                f"TO {_role(ch.get('grantee'))}{opt}")
+    if t == "fn":
+        sig = ch.get("object")
+        if not isinstance(sig, str) or not _FN_SIG.match(sig):
+            raise ManifestError(f"bad function signature: {sig!r}")
+        return f"GRANT {_priv(ch.get('privilege'))} ON FUNCTION public.{sig.removeprefix('public.')} TO {_role(ch.get('grantee'))}{opt}"
+    if t == "dacl":
+        role, schema, objtype = ch.get("role"), ch.get("schema"), ch.get("objtype")
+        if objtype not in _DOBJ or schema not in (None, "", "public"):
+            raise ManifestError(f"bad default-privilege entry: {ch!r}")
+        scope = " IN SCHEMA public" if schema else ""
+        return f"ALTER DEFAULT PRIVILEGES FOR ROLE {_role(role)}{scope} GRANT {_priv(ch.get('privilege'))} ON {_DOBJ[objtype]} TO {_role(ch.get('grantee'))}{opt}"
+    if t == "rls":
+        return f"ALTER TABLE public.{_ident(ch.get('object'), 'object')} DISABLE ROW LEVEL SECURITY"
+    raise ManifestError(f"unknown change type: {t!r}")
+
+
 def diff(before: dict, after: dict) -> dict:
-    """What `apply` changed, each with its exact restoring statement."""
+    """What `apply` changed, as structured entries. `restore` is informational; rollback rebuilds it (restore_sql)."""
     changes = []
     for kind, name, grantee, priv, grantable in sorted(_tuples(before, "rel") - _tuples(after, "rel")):
-        sql = f"GRANT {priv} ON {_OBJ[kind]} public.{_q(name)} TO {_grantee(grantee)}" + (" WITH GRANT OPTION" if grantable else "")
-        changes.append({"type": "rel", "object": name, "relkind": kind, "grantee": grantee, "privilege": priv, "restore": sql})
+        changes.append({"type": "rel", "object": name, "relkind": kind, "grantee": grantee, "privilege": priv, "grantable": bool(grantable)})
     for name, col, grantee, priv, grantable in sorted(_tuples(before, "col") - _tuples(after, "col")):
-        sql = f"GRANT {priv} ({_q(col)}) ON TABLE public.{_q(name)} TO {_grantee(grantee)}" + (" WITH GRANT OPTION" if grantable else "")
-        changes.append({"type": "col", "object": name, "column": col, "grantee": grantee, "privilege": priv, "restore": sql})
+        changes.append({"type": "col", "object": name, "column": col, "grantee": grantee, "privilege": priv, "grantable": bool(grantable)})
     for sig, grantee, priv, grantable in sorted(_tuples(before, "fn") - _tuples(after, "fn")):
-        sql = f"GRANT {priv} ON FUNCTION public.{sig.removeprefix('public.')} TO {_grantee(grantee)}" + (" WITH GRANT OPTION" if grantable else "")
-        changes.append({"type": "fn", "object": sig, "grantee": grantee, "privilege": priv, "restore": sql})
+        changes.append({"type": "fn", "object": sig, "grantee": grantee, "privilege": priv, "grantable": bool(grantable)})
     for role, schema, objtype, grantee, priv, grantable in sorted(_tuples(before, "dacl") - _tuples(after, "dacl")):
-        scope = " IN SCHEMA public" if schema else ""
-        sql = (f"ALTER DEFAULT PRIVILEGES FOR ROLE {_q(role)}{scope} GRANT {priv} ON {_DOBJ[objtype]} TO {_grantee(grantee)}"
-               + (" WITH GRANT OPTION" if grantable else ""))
-        changes.append({"type": "dacl", "object": f"{role}/{schema or 'global'}/{objtype}", "grantee": grantee, "privilege": priv,
-                        "restore": sql})
+        changes.append({"type": "dacl", "object": f"{role}/{schema or 'global'}/{objtype}", "role": role, "schema": schema,
+                        "objtype": objtype, "grantee": grantee, "privilege": priv, "grantable": bool(grantable)})
     b, a = before.get("rls") or {}, after.get("rls") or {}
     for t in sorted(b):
         if t in a and b[t][0] is False and a[t][0] is True:
-            changes.append({"type": "rls", "object": t, "restore": f"ALTER TABLE public.{_q(t)} DISABLE ROW LEVEL SECURITY"})
+            changes.append({"type": "rls", "object": t})
+    for ch in changes:
+        ch["restore"] = restore_sql(ch)
     return {"changes": changes}
 
 
 def restore_statements(manifest: dict) -> list[str]:
-    """Statements that undo `apply`, skipping the tables hardened by migrations (contact form, Mia, sales)."""
+    """Statements that undo `apply`, skipping the tables hardened by migrations (contact form, Mia, sales). Every one is
+    rebuilt from validated fields; a stored `restore` that differs from the rebuild means the manifest was edited, and
+    the whole rollback is refused before anything runs."""
     out = []
     for ch in manifest.get("changes") or []:
-        if ch["type"] in ("rel", "col", "rls") and ch["object"] in OWN_HARDENING:
+        if not isinstance(ch, dict):
+            raise ManifestError("manifest change is not an object")
+        if ch.get("type") in ("rel", "col", "rls") and ch.get("object") in OWN_HARDENING:
             continue
-        out.append(ch["restore"])
+        sql = restore_sql(ch)
+        if "restore" in ch and ch["restore"] != sql:
+            raise ManifestError(f"manifest entry was altered: {ch.get('type')} {ch.get('object')!r}")
+        out.append(sql)
     return out
 
 

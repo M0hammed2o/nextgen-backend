@@ -182,9 +182,11 @@ async def test_rollback_restores_exactly_the_recorded_privileges_and_nothing_els
 
 def test_a_tampered_manifest_cannot_open_migration_hardened_tables():
     m = {"kind": "applied", "changes": [
-        {"type": "rel", "object": "mia_email_messages", "restore": 'GRANT SELECT ON TABLE public."mia_email_messages" TO "anon"'},
+        {"type": "rel", "object": "mia_email_messages", "relkind": "r", "grantee": "anon", "privilege": "SELECT",
+         "restore": 'GRANT SELECT ON TABLE public."mia_email_messages" TO "anon"'},
         {"type": "rls", "object": "marketing_enquiries", "restore": 'ALTER TABLE public."marketing_enquiries" DISABLE ROW LEVEL SECURITY'},
-        {"type": "rel", "object": "businesses", "restore": 'GRANT SELECT ON TABLE public."businesses" TO "anon"'}]}
+        {"type": "rel", "object": "businesses", "relkind": "r", "grantee": "anon", "privilege": "SELECT",
+         "restore": 'GRANT SELECT ON TABLE public."businesses" TO "anon"'}]}
     assert pr.restore_statements(m) == ['GRANT SELECT ON TABLE public."businesses" TO "anon"']
 
 
@@ -214,3 +216,25 @@ async def test_cli_dry_run_changes_nothing_and_its_manifest_cannot_be_rolled_bac
     await db.commit()
     assert await prh.run(["rollback", "--confirm", "--manifest", str(plan)]) == 2
     assert await prh.run(["apply", "--manifest", str(plan)]) == 2                                      # no --confirm
+
+
+# ── BUG-0299 L2: rollback never replays free-text SQL from the manifest ─────────────────────────────────────────
+
+@pytest.mark.parametrize("entry", [
+    {"type": "rel", "object": "orders", "relkind": "r", "grantee": "anon", "privilege": "SELECT",
+     "restore": "GRANT SELECT ON TABLE public.\"orders\" TO \"anon\"; DROP TABLE orders"},              # appended statement
+    {"type": "rel", "object": "orders", "relkind": "r", "grantee": "anon", "privilege": "SELECT; DROP TABLE orders"},
+    {"type": "rel", "object": "orders", "relkind": "r", "grantee": "anon\"; DROP TABLE orders; --", "privilege": "SELECT"},
+    {"type": "fn", "object": "f(); DROP TABLE orders; --()", "grantee": "anon", "privilege": "EXECUTE"},
+    {"type": "dacl", "role": "app_owner", "schema": "other", "objtype": "r", "grantee": "anon", "privilege": "SELECT"},
+    {"type": "sql", "object": "x", "restore": "DROP TABLE orders"},
+])
+def test_an_edited_manifest_is_refused_before_anything_runs(entry):
+    with pytest.raises(pr.ManifestError):
+        pr.restore_statements({"changes": [entry]})
+
+
+def test_identifiers_are_quoted_when_rebuilt():
+    [sql] = pr.restore_statements({"changes": [{"type": "rel", "object": 'odd"name', "relkind": "r", "grantee": "anon",
+                                                 "privilege": "SELECT", "grantable": False}]})
+    assert sql == 'GRANT SELECT ON TABLE public."odd""name" TO "anon"'

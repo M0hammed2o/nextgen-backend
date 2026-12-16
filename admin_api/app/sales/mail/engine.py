@@ -203,7 +203,7 @@ async def ingest_one(db: AsyncSession, settings, raw: bytes, uid: int | None, no
     if c.category == "BOUNCE":
         return await _handle_bounce(db, p, now)
     thread = await _find_thread(db, p)
-    spoof = False
+    spoof, new_thread = False, thread is None
     if thread is None:
         thread = MiaEmailThread(
             id=uuid.uuid4(), subject_enc=identity.enc(p.subject), counterpart_email_enc=identity.enc(p.from_addr or ""),
@@ -230,6 +230,17 @@ async def ingest_one(db: AsyncSession, settings, raw: bytes, uid: int | None, no
     thread.last_message_at = thread.last_inbound_at = now
     thread.category = c.category if c.category not in ("AUTO_REPLY", "OTHER") else (thread.category or c.category)
     await db.flush()
+    # An unsubscribe is acted on automatically only when we can tie it to the address: a reply inside a conversation we
+    # started with that same address, or a sender our mail server authenticated (DMARC pass). Anything else could be a
+    # forgery aimed at silencing someone else, so a person confirms it (one click) -- it is never just ignored.
+    verified_sender = (not new_thread and not spoof) or p.sender_authenticated
+    if c.category == "UNSUBSCRIBE" and not verified_sender:
+        await _cancel_queued(db, thread_id=thread.id, kinds=("FOLLOW_UP", "CAMPAIGN", "REPLY"), why="unsubscribe request under review")
+        thread.status, thread.escalation_reason = "ESCALATED", "Unverified unsubscribe request: confirm it to add the address to do-not-contact"
+        await db.flush()
+        await _notify_escalation(db, settings, thread, c, p, now, simulated, reason=thread.escalation_reason)
+        audit(db, None, "mail.unsubscribe_unverified", "mia_email_thread", thread.id, {})
+        return "unsubscribe_review"
     if c.category not in ("AUTO_REPLY", "SPAM"):
         await _cancel_queued(db, thread_id=thread.id, kinds=("FOLLOW_UP", "CAMPAIGN"), why="the person replied")
         # A reply to a campaign e-mail suspends that lead's sequence: a person (or Mia's reply flow) takes over.
@@ -366,6 +377,9 @@ def build_message(settings, row: MiaEmailOutbox) -> EmailMessage:
     return msg
 
 
+SEND_STARTED = "send started"      # set (and committed) immediately before a customer e-mail is handed to the server
+UNCERTAIN = "delivery uncertain: the send was interrupted after reaching the mail server; check Sent before re-queueing"
+
 async def send_due(db: AsyncSession, settings, sender: Sender, now: datetime, clock=time.monotonic,
                    started: float | None = None) -> dict:
     """No send STARTS later than RUN_BUDGET_SECONDS after `started` (the cycle's start when called from run_cycle), so the
@@ -377,8 +391,15 @@ async def send_due(db: AsyncSession, settings, sender: Sender, now: datetime, cl
         select(MiaEmailOutbox).where(MiaEmailOutbox.status == "APPROVED", MiaEmailOutbox.next_attempt_at <= now)
         .order_by(MiaEmailOutbox.next_attempt_at).limit(SEND_BATCH).with_for_update(skip_locked=True))).scalars().all()
     for r in rows:
+        if r.kind in CUSTOMER_KINDS and r.last_error == SEND_STARTED:
+            # The previous attempt reached the mail server and was then interrupted before it could record the outcome
+            # (crash / hard deadline). The e-mail may already have been delivered, so it is NOT sent again automatically:
+            # a person checks the Sent folder and re-queues it if needed. (At-most-once for customer mail.)
+            r.status, r.last_error = "FAILED", UNCERTAIN
+            continue
         r.next_attempt_at = now + LEASE
     await db.commit()
+    rows = [r for r in rows if r.status == "APPROVED"]
     out = {"sent": 0, "failed": 0, "blocked": 0, "held": 0}
     from admin_api.app.sales import controls
     for r in rows:
@@ -396,6 +417,9 @@ async def send_due(db: AsyncSession, settings, sender: Sender, now: datetime, cl
             out["held"] += 1
             await db.commit()
             continue
+        if r.kind in CUSTOMER_KINDS:
+            r.last_error = SEND_STARTED        # durable marker: an interrupted send is detected next cycle, never repeated
+            await db.commit()
         if r.kind == "CAMPAIGN" and not r.simulated:
             from admin_api.app.sales import campaign_mail
             verdict = await campaign_mail.final_check(db, settings, r, now)      # immediately before the hand-off
@@ -417,7 +441,9 @@ async def send_due(db: AsyncSession, settings, sender: Sender, now: datetime, cl
                 await db.commit()
                 continue
             if r.guard_flags and r.requires_approval and r.approved_at is None:
+                r.last_error = None
                 out["blocked"] += 1
+                await db.commit()
                 continue
         try:
             await sender.send(build_message(settings, r))
@@ -431,7 +457,7 @@ async def send_due(db: AsyncSession, settings, sender: Sender, now: datetime, cl
             out["failed"] += 1
             await db.commit()
             continue
-        r.status, r.sent_at, r.simulated = "SENT", now, bool(sender.simulated)
+        r.status, r.sent_at, r.simulated, r.last_error = "SENT", now, bool(sender.simulated), None
         if r.thread_id and r.kind in CUSTOMER_KINDS:
             th = await db.get(MiaEmailThread, r.thread_id)
             db.add(MiaEmailMessage(thread_id=r.thread_id, direction="OUT", message_id=r.message_id, in_reply_to=r.in_reply_to,
