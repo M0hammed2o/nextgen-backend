@@ -124,3 +124,35 @@ Slug changes are admin-only (admin API), by design.
    columns; web orders stay as ordinary orders with source WEB, their tracking links stop) is optional and can be done
    later from the bridge or the new code; only after it can plain 29f56ab be deployed.
 4. Revert staff/manager merges if wanted (they only add a badge and a page).
+
+## 8. Multi-location + custom domain (migration 0058b, 2026-12-16)
+Branch `feat/multi-location-online` (backend a08a815, on top of 18cc81e). Local only; nothing pushed or deployed.
+
+**Migration `0058b_multi_location`** (down_revision `0058a_online_ordering`), expand-only:
+- new table `business_locations` (business_id, slug unique per business, name, address_label, is_active,
+  online_enabled, online_paused, hours JSONB NULL = follow business online hours, prep_minutes NULL = follow business,
+  sort_order);
+- new table `business_domains` (hostname unique, lower-case CHECK, verified default false, business_id);
+- `orders.location_id` UUID NULL, FK `ON DELETE SET NULL`, indexed.
+Old code (0058a and 29f56ab) never reads these, and every existing row gets NULL/defaults.
+
+Verified on isolated docker Postgres (127.0.0.1:56010):
+- fresh DB `ml_online_1`: 0 -> 0058b, downgrade to 0058a, upgrade to 0058b again: clean; constraint names follow the
+  naming convention (`ck_business_locations_prep_minutes_range`, `ck_business_domains_hostname_lower`, ...).
+- this branch's real-DB suite on it: 282 passed (263 previous + 19 new in `test_online_multilocation_realdb.py`).
+- fresh DB `ml_bridge_1` at 0058b: the new bridge build's `alembic upgrade head` (the start.sh boot step) is a no-op
+  and its real-DB suite passes 227/227; the old bridge `c1b6dc5` fails with "Can't locate revision
+  '0058b_multi_location'" exactly as the 0058a hazard predicted.
+
+**Bridge must carry 0058b too.** New branch `release/online-ordering-bridge-0058b` @ `416f85d` = `c1b6dc5` + a
+byte-identical `0058b_multi_location.py` (git blob `e6bfac7f...` on both branches). Once the DB is at 0058b, the
+rollback target is 416f85d, never c1b6dc5 or plain 29f56ab. Schema rollback: `alembic downgrade 0058a_online_ordering`
+(drops the two tables and `orders.location_id`; location on past orders is lost, orders stay) from 416f85d or new code.
+
+**Order of production changes:** backup -> deploy backend (start.sh migrates 0058 -> 0058a -> 0058b) -> insert the
+tenant's location and domain rows (SQL, admin only) -> `ALLOWED_ORIGINS` += `https://aicha.africa,https://www.aicha.africa`
+-> site on Cloudflare Pages with custom domain -> staff till build (location label). Exact commands and rows:
+`C:\Users\junsm\Downloads\NextGen-Client-AiCHA\DOMAIN_SETUP_aicha.africa.md` (RELEASE_APPROVAL_CHECKPOINT).
+
+**CORS:** `ALLOWED_ORIGINS` is read from env (config.py:144) and split on commas in main.py; no code change is needed,
+only the Render env var. Product images are plain `<img>` loads of public storage URLs and need no CORS.

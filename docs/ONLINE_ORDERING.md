@@ -162,3 +162,23 @@ Demo kit: `C:\Users\junsm\Downloads\NextGen-Client-AiCHA\online_ordering_demo\` 
 (31 real-Postgres tests over HTTP), plus the storefront's `npx vitest run`.
 
 Deployment package: docs/ONLINE_ORDERING_DEPLOYMENT.md.
+
+## 12. Locations and custom domains (2026-12-16, migration 0058b)
+- One business, several **locations** sharing one catalogue (`business_locations`). A location has its own slug,
+  name, address label, online on/off, pause, hours and prep time; a business-level pause pauses all of them.
+- Public: `GET /online/{slug}/menu?location=<loc>` returns `locations[]` and the selected `location`; without
+  `?location` at a multi-location business the status is `CHOOSE_LOCATION`. `POST /online/{slug}/orders` takes
+  `location_slug`, **required** when the business has active locations. It must be one of THAT business's active
+  locations (`LOCATION_NOT_FOUND` 404 otherwise, including another tenant's slug), and that location must be enabled,
+  unpaused and open (`STORE_NOT_ACCEPTING_ORDERS` 409, reason PAUSED / UNAVAILABLE / CLOSED). The order is written with
+  that `location_id`; there is no fallback to another location. `location_slug` is part of the idempotency request
+  hash, so re-using a key for another location is `IDEMPOTENCY_KEY_REUSED`.
+- `GET /online/resolve?domain=<host>` (or the Origin header): hostname -> storefront slug + locations, from
+  **verified** `business_domains` rows only (a `www.` prefix falls back to the bare domain). Tenant resolution stays
+  server-side; the slug is public data.
+- Tracking response and the staff `OrderResponse` carry the location (`location` / `location_id`, `location_name`).
+  `location_name` is a column_property read through `Order.safe_location_name`, so serialising never lazy-loads.
+- Per-location stock is NOT built (Friday scope). It attaches later as a nullable `location_id` on the stock ledger
+  plus a per-location availability check in `_check_lines_public`; the storefront already revalidates the cart
+  against the chosen location's menu.
+- Locations and domains are inserted by a platform admin (SQL; no manager UI yet).
