@@ -13,6 +13,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.core.config import get_settings
 from backend.app.core.errors import AppError, InvalidTransitionError, NotFoundError
+from backend.app.pos.locations import (
+    PosLocationContext,
+    assert_can_mutate_order_location,
+    pos_location_context,
+)
 from backend.app.core.ownership import require_owned
 from backend.app.core.pagination import CursorParams, PaginatedResponse, PaginationMeta, encode_cursor
 from backend.app.core.rbac import AuthUser, require_owner_or_manager, require_staff_or_above
@@ -56,6 +61,8 @@ class OrderItemResponse(BaseModel):
     # other line, which was resolved and priced server-side from the live
     # menu catalog (POS orders, and dashboard orders that set menu_item_id).
     is_ad_hoc_price: bool = False
+    is_custom: bool = False
+    custom_description: str | None = None
     model_config = {"from_attributes": True}
 
 
@@ -474,6 +481,7 @@ async def list_orders(
     source: str | None = Query(default=None, max_length=32, pattern=r"^[A-Z_]+$"),
     cursor: str | None = None,
     limit: int = Query(default=25, ge=1, le=100),
+    location_id: uuid.UUID | None = Query(default=None, description="0058c: one location's orders"),
     user: AuthUser = Depends(require_staff_or_above),
     db: AsyncSession = Depends(get_db),
 ):
@@ -487,6 +495,9 @@ async def list_orders(
     if source:
         # Optional channel filter, e.g. ?source=WEB for the online-orders list.
         query = query.where(Order.source == source)
+    if location_id is not None:
+        # Filter only; tenant scope is the business_id clause above.
+        query = query.where(Order.location_id == location_id)
 
     if live:
         query = query.where(Order.status.in_(LIVE_STATUSES))
@@ -554,21 +565,26 @@ async def update_order_status(
     body: StatusUpdateRequest,
     user: AuthUser = Depends(require_staff_or_above),
     db: AsyncSession = Depends(get_db),
+    pos_ctx: PosLocationContext = Depends(pos_location_context),
 ):
     """
     Update order status with transition validation.
     Creates an OrderEvent audit record.
     Publishes to Redis for SSE live updates.
     """
+    # FOR UPDATE (0058c): two concurrent cancels serialise here, so the
+    # second sees CANCELLED, fails transition validation, and stock is
+    # restored exactly once.
     result = await db.execute(
         select(Order).where(
             Order.id == order_id,
             Order.business_id == user.business_id,
-        )
+        ).with_for_update()
     )
     order = result.scalar_one_or_none()
     if not order:
         raise NotFoundError("Order", str(order_id))
+    await assert_can_mutate_order_location(db, user, order.location_id, pos_ctx)
 
     # ── Validate transition ──────────────────────────────────────────────
     current = OrderStatus(order.status)
@@ -1003,6 +1019,7 @@ async def update_payment_status(
     body: PaymentUpdateRequest,
     user: AuthUser = Depends(require_staff_or_above),
     db: AsyncSession = Depends(get_db),
+    pos_ctx: PosLocationContext = Depends(pos_location_context),
 ):
     """
     Record HOW and WHEN payment was taken on an order — not a general-purpose
@@ -1026,6 +1043,7 @@ async def update_payment_status(
     order = result.scalar_one_or_none()
     if not order:
         raise NotFoundError("Order", str(order_id))
+    await assert_can_mutate_order_location(db, user, order.location_id, pos_ctx)
 
     new_status = body.payment_status
     old_payment_status = order.payment_status

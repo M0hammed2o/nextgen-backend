@@ -743,6 +743,7 @@ async def submit_order(slug: str, request: Request, body: OrderIn, db: AsyncSess
             # inventory/cancellation.py) reverses it, idempotently.
             consumption = await post_sale_consumption(
                 db, business_id=business.id, order_id=order_id, resolved_items=resolved, occurred_at=now,
+                location_id=location.id if location else None,  # 0058c per-location stock
             )
             if consumption.menu_items_without_recipe:
                 db.add(AuditEvent(

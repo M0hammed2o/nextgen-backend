@@ -23,6 +23,8 @@ from decimal import ROUND_HALF_UP, Decimal
 
 from datetime import date, datetime, timedelta, timezone as tz
 
+import uuid
+
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 from sqlalchemy import case, exists, func, select
@@ -98,6 +100,7 @@ class DailyBreakdown(BaseModel):
 @router.get("/summary", response_model=AnalyticsSummary)
 async def get_summary(
     period: str = Query(default="7d", pattern=r"^(today|7d|30d)$"),
+    location_id: uuid.UUID | None = Query(default=None, description="0058c: one location"),
     user: AuthUser = Depends(require_owner_or_manager),
     db: AsyncSession = Depends(get_db),
 ):
@@ -140,6 +143,7 @@ async def get_summary(
             func.count(func.distinct(Order.phone_number)).label("unique_customers"),
         ).where(
             Order.business_id == user.business_id,
+            *_loc(location_id),
             sale_timestamp_expr() >= cutoff_dt,
         )
     )
@@ -186,6 +190,7 @@ async def get_summary(
 async def get_top_items(
     days: int = Query(default=30, ge=1, le=90),
     limit: int = Query(default=10, ge=1, le=50),
+    location_id: uuid.UUID | None = Query(default=None, description="0058c: one location"),
     user: AuthUser = Depends(require_owner_or_manager),
     db: AsyncSession = Depends(get_db),
 ):
@@ -210,6 +215,7 @@ async def get_top_items(
         .join(Order, OrderItem.order_id == Order.id)
         .where(
             OrderItem.business_id == user.business_id,
+            *_loc(location_id),
             sale_timestamp_expr() >= cutoff,
             IS_SALE,
         )
@@ -231,6 +237,7 @@ async def get_top_items(
 @router.get("/daily", response_model=list[DailyBreakdown])
 async def get_daily_breakdown(
     days: int = Query(default=30, ge=1, le=90),
+    location_id: uuid.UUID | None = Query(default=None, description="0058c: one location"),
     user: AuthUser = Depends(require_owner_or_manager),
     db: AsyncSession = Depends(get_db),
 ):
@@ -264,6 +271,7 @@ async def get_daily_breakdown(
         )
         .where(
             Order.business_id == user.business_id,
+            *_loc(location_id),
             sale_timestamp_expr() >= cutoff_dt,
         )
         .group_by(order_day_expr)
@@ -327,6 +335,7 @@ class AverageOrderValue(BaseModel):
 @router.get("/average-order-value", response_model=AverageOrderValue)
 async def get_average_order_value(
     period: str = Query(default="7d", pattern=r"^(today|7d|30d)$"),
+    location_id: uuid.UUID | None = Query(default=None, description="0058c: one location"),
     user: AuthUser = Depends(require_owner_or_manager),
     db: AsyncSession = Depends(get_db),
 ):
@@ -357,6 +366,7 @@ async def get_average_order_value(
                 refunds_cents_expr().label("refunds_cents"),
             ).where(
                 Order.business_id == user.business_id,
+                *_loc(location_id),
                 sale_timestamp_expr() >= cutoff_dt,
             )
         )
@@ -403,6 +413,7 @@ class PaymentMethodsReport(BaseModel):
 @router.get("/payment-methods", response_model=PaymentMethodsReport)
 async def get_payment_method_breakdown(
     days: int = Query(default=30, ge=1, le=90),
+    location_id: uuid.UUID | None = Query(default=None, description="0058c: one location"),
     user: AuthUser = Depends(require_owner_or_manager),
     db: AsyncSession = Depends(get_db),
 ):
@@ -471,6 +482,7 @@ async def get_payment_method_breakdown(
 
     sale_filter = (
         Order.business_id == user.business_id,
+        *_loc(location_id),
         sale_timestamp_expr() >= since,
         IS_SALE,
     )
@@ -593,3 +605,73 @@ async def get_payment_method_breakdown(
         total_refunds_cents=sum(m.refunds_cents for m in methods),
         total_net_cents=sum(m.net_cents for m in methods),
     )
+
+def _loc(location_id) -> list:
+    """0058c optional location filter (a narrowing only; the business_id
+    clause beside it is the tenant boundary)."""
+    return [Order.location_id == location_id] if isinstance(location_id, uuid.UUID) else []
+
+
+class LocationSales(BaseModel):
+    location_id: uuid.UUID | None
+    location_name: str
+    online_orders: int
+    online_revenue_cents: int
+    in_person_orders: int
+    in_person_revenue_cents: int
+    total_orders: int
+    total_revenue_cents: int
+
+
+@router.get("/locations", response_model=list[LocationSales])
+async def get_sales_by_location(
+    start_date: date | None = Query(default=None),
+    end_date: date | None = Query(default=None),
+    user: AuthUser = Depends(require_owner_or_manager),
+    db: AsyncSession = Depends(get_db),
+):
+    """Sales per location, online (source WEB) vs in person (source POS),
+    using the shared sale definition. Revenue is gross (refunds are tracked
+    per order in the summary). NULL location = unassigned / default."""
+    from shared.models.business import Business
+    from shared.models.location import BusinessLocation
+
+    biz = await db.get(Business, user.business_id)
+    tz_name = biz.timezone if biz else "Africa/Johannesburg"
+    today = today_date_for_business(tz_name)
+    start = start_date or (today - timedelta(days=6))
+    end = end_date or today
+    start_dt = local_midnight_to_utc(start, tz_name)
+    end_dt = local_midnight_to_utc(end + timedelta(days=1), tz_name)
+
+    online = Order.source == "WEB"
+    in_person = Order.source == "POS"
+    rows = (await db.execute(
+        select(
+            Order.location_id,
+            func.count(Order.id).filter(online).label("online_orders"),
+            func.coalesce(func.sum(Order.total_cents).filter(online), 0).label("online_rev"),
+            func.count(Order.id).filter(in_person).label("pos_orders"),
+            func.coalesce(func.sum(Order.total_cents).filter(in_person), 0).label("pos_rev"),
+            func.count(Order.id).label("total_orders"),
+            func.coalesce(func.sum(Order.total_cents), 0).label("total_rev"),
+        ).where(
+            Order.business_id == user.business_id,
+            IS_SALE,
+            sale_timestamp_expr() >= start_dt,
+            sale_timestamp_expr() < end_dt,
+        ).group_by(Order.location_id)
+    )).all()
+    names = {r[0]: r[1] for r in (await db.execute(
+        select(BusinessLocation.id, BusinessLocation.name).where(
+            BusinessLocation.business_id == user.business_id))).all()}
+    return [
+        LocationSales(
+            location_id=r.location_id,
+            location_name=names.get(r.location_id, "(unassigned)") if r.location_id else "(unassigned)",
+            online_orders=int(r.online_orders or 0), online_revenue_cents=int(r.online_rev or 0),
+            in_person_orders=int(r.pos_orders or 0), in_person_revenue_cents=int(r.pos_rev or 0),
+            total_orders=int(r.total_orders or 0), total_revenue_cents=int(r.total_rev or 0),
+        )
+        for r in rows
+    ]

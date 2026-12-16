@@ -479,6 +479,7 @@ async def delete_ingredient(
 async def get_stock_levels(
     below_par_only: bool = Query(False),
     as_of: datetime | None = Query(None),
+    location_id: uuid.UUID | None = Query(None, description="0058c: one location's stock; omit for all"),
     user: AuthUser = Depends(require_staff_or_above),
     db: AsyncSession = Depends(get_db),
 ):
@@ -503,7 +504,14 @@ async def get_stock_levels(
         .scalars()
         .all()
     )
-    on_hand = await stock_on_hand(db, user.business_id, as_of=as_of)
+    default_loc = None
+    if location_id is not None:
+        from backend.app.pos.locations import default_location_id, validate_location
+        await validate_location(db, user.business_id, location_id, require_active=False)
+        default_loc = await default_location_id(db, user.business_id)
+    on_hand = await stock_on_hand(
+        db, user.business_id, as_of=as_of, location_id=location_id, default_location_id=default_loc,
+    )
 
     out: list[StockLevelResponse] = []
     for ingredient in ingredients:

@@ -370,6 +370,7 @@ class LiveStockResponse(BaseModel):
 @router.get("/live-stock", response_model=LiveStockResponse)
 async def get_live_stock(
     attention_only: bool = Query(False),
+    location_id: uuid.UUID | None = Query(None, description="0058c: one location's stock; omit for all"),
     user: AuthUser = Depends(require_staff_or_above),
     db: AsyncSession = Depends(get_db),
 ):
@@ -418,12 +419,18 @@ async def get_live_stock(
     since = last_count.cutoff_at if last_count else None
 
     ingredient_ids = [i.id for i in ingredients]
+    loc_kw: dict = {}
+    if location_id is not None:
+        from backend.app.pos.locations import default_location_id, validate_location
+        await validate_location(db, user.business_id, location_id, require_active=False)
+        loc_kw = {"location_id": location_id,
+                  "default_location_id": await default_location_id(db, user.business_id)}
     totals = await movement_totals_by_type(
-        db, user.business_id, since=since, ingredient_ids=ingredient_ids
+        db, user.business_id, since=since, ingredient_ids=ingredient_ids, **loc_kw
     )
-    on_hand = await stock_on_hand(db, user.business_id, ingredient_ids=ingredient_ids)
+    on_hand = await stock_on_hand(db, user.business_id, ingredient_ids=ingredient_ids, **loc_kw)
     opening_at_start = (
-        await stock_on_hand(db, user.business_id, as_of=since, ingredient_ids=ingredient_ids)
+        await stock_on_hand(db, user.business_id, as_of=since, ingredient_ids=ingredient_ids, **loc_kw)
         if since else {}
     )
 

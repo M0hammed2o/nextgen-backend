@@ -32,7 +32,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -315,6 +315,7 @@ def build_movement(
     idempotency_key: str | None = None,
     notes: str | None = None,
     occurred_at: datetime | None = None,
+    location_id: uuid.UUID | None = None,
 ) -> StockMovement:
     """
     Construct (but do not add) one ledger movement, with its rand value
@@ -335,6 +336,7 @@ def build_movement(
         notes=notes,
         occurred_at=when,
         created_at=datetime.now(timezone.utc),
+        location_id=location_id,
     )
 
 
@@ -348,6 +350,7 @@ async def post_sale_consumption(
     created_by_user_id: uuid.UUID | None = None,
     occurred_at: datetime | None = None,
     movement_type: str = StockMovementType.SALE_CONSUMPTION.value,
+    location_id: uuid.UUID | None = None,
 ) -> ConsumptionResult:
     """
     Resolve an order's recipes and stage one negative movement per ingredient.
@@ -394,6 +397,7 @@ async def post_sale_consumption(
                 created_by_user_id=created_by_user_id,
                 idempotency_key=sale_idempotency_key(order_id, line.ingredient_id),
                 occurred_at=occurred_at,
+                location_id=location_id,  # 0058c: the order's location (NULL = default)
             )
         )
 
@@ -471,6 +475,7 @@ async def reverse_sale_consumption(
                 created_by_user_id=created_by_user_id,
                 idempotency_key=reversal_idempotency_key(order_id, original.ingredient_id),
                 notes=notes,
+                location_id=original.location_id,  # restore to the location it left
             )
         )
         already.add(original.ingredient_id)
@@ -487,9 +492,16 @@ async def stock_on_hand(
     *,
     as_of: datetime | None = None,
     ingredient_ids: list[uuid.UUID] | None = None,
+    location_id: uuid.UUID | None = None,
+    default_location_id: uuid.UUID | None = None,
 ) -> dict[uuid.UUID, int]:
     """
     Net stock per ingredient: the sum of every movement up to `as_of`.
+
+    `location_id` (0058c) narrows to one location. Movements with a NULL
+    location belong to the business's default location, so pass
+    `default_location_id` too: when it equals `location_id` they are counted.
+    No `location_id` = all locations combined (the pre-0058c behaviour).
 
     `as_of` is compared against occurred_at (the business event time), not
     created_at, so a stocktake cut-off excludes sales rung up while staff
@@ -504,6 +516,12 @@ async def stock_on_hand(
         stmt = stmt.where(StockMovement.occurred_at <= as_of)
     if ingredient_ids:
         stmt = stmt.where(StockMovement.ingredient_id.in_(list(set(ingredient_ids))))
+    if location_id is not None:
+        if default_location_id is not None and default_location_id == location_id:
+            stmt = stmt.where(or_(StockMovement.location_id == location_id,
+                                  StockMovement.location_id.is_(None)))
+        else:
+            stmt = stmt.where(StockMovement.location_id == location_id)
 
     return {row[0]: int(row[1] or 0) for row in (await db.execute(stmt)).all()}
 
@@ -515,6 +533,8 @@ async def movement_totals_by_type(
     since: datetime | None = None,
     until: datetime | None = None,
     ingredient_ids: list[uuid.UUID] | None = None,
+    location_id: uuid.UUID | None = None,
+    default_location_id: uuid.UUID | None = None,
 ) -> dict[tuple[uuid.UUID, str], int]:
     """
     Totals keyed by (ingredient_id, movement_type) over a period — the raw
@@ -538,5 +558,11 @@ async def movement_totals_by_type(
         stmt = stmt.where(StockMovement.occurred_at <= until)
     if ingredient_ids:
         stmt = stmt.where(StockMovement.ingredient_id.in_(list(set(ingredient_ids))))
+    if location_id is not None:
+        if default_location_id is not None and default_location_id == location_id:
+            stmt = stmt.where(or_(StockMovement.location_id == location_id,
+                                  StockMovement.location_id.is_(None)))
+        else:
+            stmt = stmt.where(StockMovement.location_id == location_id)
 
     return {(row[0], row[1]): int(row[2] or 0) for row in (await db.execute(stmt)).all()}

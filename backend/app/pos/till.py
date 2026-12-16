@@ -6,6 +6,7 @@ unit-testable without a database.
 
 def compute_expected_cash_cents(
     opening_float_cents: int, cash_sales_cents: int, cash_refunds_cents: int = 0,
+    *, cash_in_cents: int = 0, cash_out_cents: int = 0,
 ) -> int:
     """
     Expected cash in the drawer at close = opening float + cash sales - cash
@@ -15,7 +16,8 @@ def compute_expected_cash_cents(
     out of the same drawer). Cash-paid-in/paid-out ledger entries (Phase 14)
     are not modelled yet — see KNOWN_BUGS.md / TODO.md.
     """
-    return opening_float_cents + cash_sales_cents - cash_refunds_cents
+    # 0058c: cash paid in / out of the drawer (till_cash_movements).
+    return opening_float_cents + cash_sales_cents + cash_in_cents - cash_out_cents - cash_refunds_cents
 
 
 def compute_variance_cents(expected_cash_cents: int, counted_cash_cents: int) -> int:

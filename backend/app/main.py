@@ -308,6 +308,7 @@ from backend.app.api.v1.routes_menu import router as menu_router
 from backend.app.api.v1.routes_orders import router as orders_router
 from backend.app.api.v1.routes_customers import router as customers_router
 from backend.app.api.v1.routes_pos import router as pos_router
+from backend.app.api.v1.routes_locations import router as locations_router
 from backend.app.api.v1.routes_external_orders import router as external_orders_router
 from backend.app.api.v1.routes_delivery import router as delivery_router
 from backend.app.api.v1.routes_import import router as import_router
@@ -375,6 +376,7 @@ app.include_router(receipt_public_router, prefix=PREFIX)
 # no auth; tenant resolved from the slug only) + its owner/manager settings.
 app.include_router(online_ordering_public_router, prefix=PREFIX)
 app.include_router(online_ordering_manager_router, prefix=PREFIX)
+app.include_router(locations_router, prefix=PREFIX)
 app.include_router(billing_settings_router, prefix=PREFIX)
 app.include_router(loyalty_router, prefix=PREFIX)
 app.include_router(specials_router, prefix=PREFIX)

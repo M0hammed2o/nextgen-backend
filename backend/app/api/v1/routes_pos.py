@@ -18,7 +18,7 @@ rationale.
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import func, select
 from sqlalchemy import update as sa_update
@@ -39,6 +39,16 @@ from backend.app.db.session import get_db
 from backend.app.inventory.ledger import post_sale_consumption, reverse_sale_consumption
 from backend.app.pos.pricing import POSAddOnSelection, POSItemInput, resolve_pos_items
 from backend.app.pos.till import compute_expected_cash_cents, compute_variance_cents
+from backend.app.pos.locations import (
+    MAX_CUSTOM_QUANTITY,
+    MAX_CUSTOM_UNIT_PRICE_CENTS,
+    PosLocationContext,
+    assert_can_mutate_order_location,
+    business_has_locations,
+    pos_location_context,
+    resolve_sale_location,
+    validate_location,
+)
 from backend.app.receipts.whatsapp_receipt import (
     ReceiptDestinationUnavailable,
     resolve_receipt_customer_and_phone,
@@ -51,7 +61,8 @@ from shared.models.audit import AuditEvent
 from shared.models.business import Business
 from shared.models.order import Order, OrderEvent, OrderItem
 from shared.models.pos_payment import POSPaymentAllocation, POSPaymentLinkIntent
-from shared.models.till import TillSession
+from shared.models.location import BusinessLocation
+from shared.models.till import TillCashMovement, TillSession
 from shared.models.user import BusinessUser
 from shared.utils import format_order_number
 
@@ -113,8 +124,29 @@ class POSPaymentAllocationRequest(BaseModel):
         return self
 
 
+class POSCustomItemRequest(BaseModel):
+    """A till "Add Custom Item" line (0058c): transaction-only, no catalogue
+    product, staff-typed price. Never deducts stock."""
+    name: str = Field(min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=500)
+    unit_price_cents: int = Field(gt=0, le=MAX_CUSTOM_UNIT_PRICE_CENTS)
+    quantity: int = Field(ge=1, le=MAX_CUSTOM_QUANTITY)
+    prep_instructions: str | None = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def _strip(self) -> "POSCustomItemRequest":
+        self.name = self.name.strip()
+        if not self.name:
+            raise ValueError("name is required")
+        return self
+
+
 class POSOrderCreateRequest(BaseModel):
-    items: list[POSOrderItemRequest] = Field(min_length=1)
+    # min_length dropped to 0 in 0058c so a sale of only custom items is
+    # possible; validate_has_lines below still requires >= 1 line overall.
+    items: list[POSOrderItemRequest] = Field(default_factory=list)
+    custom_items: list[POSCustomItemRequest] = Field(default_factory=list, max_length=50)
+    location_id: uuid.UUID | None = None
     order_mode: str = Field(default="PICKUP", pattern=r"^(PICKUP|DELIVERY|DINE_IN)$")
     table_number: str | None = Field(default=None, max_length=32)
     customer_name: str | None = Field(default=None, max_length=255)
@@ -157,6 +189,12 @@ class POSOrderCreateRequest(BaseModel):
     idempotency_key: str | None = Field(default=None, max_length=128)
 
     @model_validator(mode="after")
+    def validate_has_lines(self) -> "POSOrderCreateRequest":
+        if not self.items and not self.custom_items:
+            raise ValueError("items must contain at least 1 item")
+        return self
+
+    @model_validator(mode="after")
     def validate_payment_shape(self) -> "POSOrderCreateRequest":
         if self.payments is not None and self.payment_method is not None:
             raise ValueError("Use either payment_method or payments, not both")
@@ -195,10 +233,47 @@ class POSOrderCreateRequest(BaseModel):
 
 class TillOpenRequest(BaseModel):
     opening_float_cents: int = Field(ge=0)
+    location_id: uuid.UUID | None = None
+    register_name: str | None = Field(default=None, max_length=64)
 
 
 class TillCloseRequest(BaseModel):
     counted_cash_cents: int = Field(ge=0)
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class TillCashMovementRequest(BaseModel):
+    kind: str = Field(pattern=r"^(CASH_IN|CASH_OUT)$")
+    amount_cents: int = Field(gt=0, le=100_000_000)
+    reason: str = Field(min_length=1, max_length=255)
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class DrawerOpenRequest(BaseModel):
+    reason: str = Field(default="No sale", min_length=1, max_length=255)
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class DrawerEventRequest(BaseModel):
+    """Contract of the printing module (pos-hooks.ts DrawerAuditSink)."""
+    reason: str = Field(default="No sale", min_length=1, max_length=255)
+    location_id: uuid.UUID | None = None
+    register_id: str | None = Field(default=None, max_length=64,
+                                    description="Till session id, or register name")
+    client_event_id: str | None = Field(default=None, max_length=128)
+
+
+class TillCashMovementResponse(BaseModel):
+    id: uuid.UUID
+    till_session_id: uuid.UUID
+    location_id: uuid.UUID | None
+    kind: str
+    amount_cents: int
+    reason: str | None
+    created_by_user_id: uuid.UUID
+    created_by_name: str | None = None
+    created_at: datetime
+    model_config = {"from_attributes": True}
 
 
 class TillSessionResponse(BaseModel):
@@ -215,6 +290,11 @@ class TillSessionResponse(BaseModel):
     cash_refunds_cents: int | None = None
     opened_at: datetime
     closed_at: datetime | None
+    location_id: uuid.UUID | None = None
+    location_name: str | None = None
+    register_name: str | None = "Main"
+    notes: str | None = None
+    closing_summary: dict | None = None
     model_config = {"from_attributes": True}
 
 
@@ -234,6 +314,11 @@ class TillSessionHistoryEntry(BaseModel):
     closed_at: datetime | None
     opened_by_name: str | None = None
     closed_by_name: str | None = None
+    location_id: uuid.UUID | None = None
+    location_name: str | None = None
+    register_name: str = "Main"
+    notes: str | None = None
+    closing_summary: dict | None = None
 
 
 class POSRefundRequest(BaseModel):
@@ -385,6 +470,9 @@ class POSSettingsResponse(BaseModel):
     # "POS is off for this tenant" and adjust its own nav/till UI, instead
     # of discovering it only by having every other POS call come back 409.
     pos_enabled: bool = True
+    # 0058c: the till's "Add Custom Item" button.
+    custom_items_enabled: bool = False
+    max_custom_unit_price_cents: int = MAX_CUSTOM_UNIT_PRICE_CENTS
 
 
 class POSPaymentIntentCreateRequest(BaseModel):
@@ -585,7 +673,10 @@ async def _compute_cash_portion(db: AsyncSession, order: Order, requested_cents:
     return 0
 
 
-async def _get_open_till(db: AsyncSession, business_id: uuid.UUID) -> TillSession:
+async def _get_open_till(
+    db: AsyncSession, business_id: uuid.UUID,
+    location_id: uuid.UUID | None = None, register_name: str | None = None,
+) -> TillSession:
     """
     Load (and lock) this business's OPEN till session.
 
@@ -602,6 +693,9 @@ async def _get_open_till(db: AsyncSession, business_id: uuid.UUID) -> TillSessio
     every checkout for this business — fall back to the most recently
     opened session and log it as the real bug it would be.
     """
+    # 0058c: a multi-location sale attaches to an OPEN register of ITS
+    # location (named register, or the only one open there); a tenant
+    # without locations keeps the single legacy session.
     query = (
         select(TillSession)
         .where(
@@ -610,6 +704,21 @@ async def _get_open_till(db: AsyncSession, business_id: uuid.UUID) -> TillSessio
         )
         .with_for_update()
     )
+    if location_id is not None:
+        query = query.where(TillSession.location_id == location_id)
+        if register_name:
+            query = query.where(TillSession.register_name == register_name)
+        else:
+            count = (await db.execute(
+                select(func.count(TillSession.id)).where(
+                    TillSession.business_id == business_id,
+                    TillSession.status == "OPEN",
+                    TillSession.location_id == location_id,
+                )
+            )).scalar_one()
+            if count > 1:
+                raise AppError("REGISTER_REQUIRED",
+                               "More than one register is open here - choose your register", 409)
     try:
         session = (await db.execute(query)).scalar_one_or_none()
     except MultipleResultsFound:
@@ -758,6 +867,7 @@ async def get_pos_settings(
             business.staff_stocktake_tab_enabled and business.inventory_enabled
         ),
         pay_by_link_enabled=_pos_link_provider(business) is not None,
+        custom_items_enabled=bool(getattr(business, "pos_custom_items_enabled", False)),
     )
 
 
@@ -800,6 +910,7 @@ async def create_pos_payment_intent(
     body: POSPaymentIntentCreateRequest,
     user: AuthUser = Depends(require_staff_or_above),
     db: AsyncSession = Depends(get_db),
+    pos_ctx: PosLocationContext = Depends(pos_location_context),
 ):
     """
     Create a WhatsApp-delivered payment-link request for a POS split-payment
@@ -811,12 +922,20 @@ async def create_pos_payment_intent(
     if not business:
         raise NotFoundError("Business")
 
-    till_result = await db.execute(
-        select(TillSession.id).where(
-            TillSession.business_id == user.business_id,
-            TillSession.status == "OPEN",
-        )
+    till_query = select(TillSession.id).where(
+        TillSession.business_id == user.business_id,
+        TillSession.status == "OPEN",
     )
+    # 0058c: with several registers open, use this till's location/register.
+    if not isinstance(pos_ctx, PosLocationContext):
+        pos_ctx = PosLocationContext(None, None)
+    intent_location_id = await resolve_sale_location(db, user.business_id, None, pos_ctx) \
+        if pos_ctx.raw_location_id else None
+    if intent_location_id is not None:
+        till_query = till_query.where(TillSession.location_id == intent_location_id)
+        if pos_ctx.register_name:
+            till_query = till_query.where(TillSession.register_name == pos_ctx.register_name)
+    till_result = await db.execute(till_query.order_by(TillSession.opened_at.desc()).limit(1))
     till_session_id = till_result.scalar_one_or_none()
     if not till_session_id:
         raise AppError("TILL_NOT_OPEN", "Open the till before requesting a payment link", 409)
@@ -1012,6 +1131,7 @@ async def create_pos_order(
     body: POSOrderCreateRequest,
     user: AuthUser = Depends(require_staff_or_above),
     db: AsyncSession = Depends(get_db),
+    pos_ctx: PosLocationContext = Depends(pos_location_context),
 ):
     """
     Ring up and PAY for an order at the till in one atomic operation. Every
@@ -1036,8 +1156,15 @@ async def create_pos_order(
         if existing_order:
             return OrderResponse.model_validate(existing_order)
 
+    # ── 0058c: which location is this sale for? Validated against the JWT's
+    #    business; None for a tenant without locations (unchanged path). ──
+    sale_location_id = await resolve_sale_location(db, user.business_id, body.location_id, pos_ctx)
+
     # ── Till must be open before any sale can be rung up ──────────────────
-    till_session = await _get_open_till(db, user.business_id)
+    till_session = await _get_open_till(
+        db, user.business_id, sale_location_id,
+        pos_ctx.register_name if sale_location_id and isinstance(pos_ctx, PosLocationContext) else None,
+    )
 
     biz_check_result = await db.execute(
         select(Business).where(Business.id == user.business_id)
@@ -1105,8 +1232,16 @@ async def create_pos_order(
     # Resolve and price every line item against the live menu BEFORE any
     # mutation — an invalid item/option/add-on must never consume an order
     # number or leave a partial order behind.
-    resolved_items = await resolve_pos_items(db, user.business_id, item_inputs)
+    resolved_items = await resolve_pos_items(db, user.business_id, item_inputs) if item_inputs else []
     subtotal_cents = sum(r.breakdown.line_total_cents for r in resolved_items)
+
+    # 0058c custom lines: only when the tenant switched the feature on. The
+    # price is the staff-typed one (bounded by POSCustomItemRequest); every
+    # catalogue line above is still priced server-side.
+    if body.custom_items and not business.pos_custom_items_enabled:
+        raise AppError("CUSTOM_ITEMS_NOT_ENABLED", "Custom items are not enabled for this business", 409)
+    custom_line_totals = [c.unit_price_cents * c.quantity for c in body.custom_items]
+    subtotal_cents += sum(custom_line_totals)
 
     if body.discount_cents > subtotal_cents:
         raise AppError(
@@ -1293,7 +1428,9 @@ async def create_pos_order(
     # (starting at ACCEPTED — no separate "accept" click, since paying for
     # it at the till already is the acceptance). A pure grab-and-go sale
     # (drinks, packaged snacks) completes immediately with no kitchen ticket.
-    needs_kitchen = any(r.requires_preparation for r in resolved_items)
+    needs_kitchen = any(r.requires_preparation for r in resolved_items) or any(
+        bool((c.prep_instructions or "").strip()) for c in body.custom_items
+    )
     initial_status = OrderStatus.ACCEPTED if needs_kitchen else OrderStatus.COMPLETED
 
     # ── Atomic order-number increment (same pattern as the manual-order route) ─
@@ -1348,6 +1485,7 @@ async def create_pos_order(
         cash_tendered_cents=(body.cash_tendered_cents if body.payments is None else None),
         change_due_cents=(change_due_cents if body.payments is None else None),
         till_session_id=till_session.id,
+        location_id=sale_location_id,
         idempotency_key=body.idempotency_key,
         created_by_user_id=user.user_id,
         order_mode=body.order_mode,
@@ -1402,6 +1540,25 @@ async def create_pos_order(
                 add_ons_snapshot=resolved.add_ons_snapshot or None,
                 removed_ingredients_snapshot=resolved.removed_ingredients_snapshot or None,
                 special_instructions=resolved.special_instructions,
+            ))
+
+        for custom, line_total in zip(body.custom_items, custom_line_totals):
+            db.add(OrderItem(
+                order_id=order.id,
+                business_id=user.business_id,
+                menu_item_id=None,
+                name_snapshot=custom.name,
+                base_price_cents=custom.unit_price_cents,
+                option_adjustment_cents=0,
+                add_on_total_cents=0,
+                unit_price_cents=custom.unit_price_cents,
+                quantity=custom.quantity,
+                line_total_cents=line_total,
+                special_instructions=(custom.prep_instructions or None),
+                is_ad_hoc_price=True,
+                is_custom=True,
+                custom_description=(custom.description or None),
+                custom_created_by_user_id=user.user_id,
             ))
 
         db.add(OrderEvent(
@@ -1532,6 +1689,7 @@ async def create_pos_order(
                 resolved_items=resolved_items,
                 created_by_user_id=user.user_id,
                 occurred_at=now,
+                location_id=sale_location_id,
             )
             if consumption.menu_items_without_recipe:
                 db.add(AuditEvent(
@@ -1649,7 +1807,9 @@ async def _load_pos_order_for_reversal(db: AsyncSession, business_id: uuid.UUID,
     return order
 
 
-async def _require_open_till_for_cash_reversal(db: AsyncSession, business_id: uuid.UUID, order: Order) -> None:
+async def _require_open_till_for_cash_reversal(
+    db: AsyncSession, business_id: uuid.UUID, order: Order, pos_ctx: PosLocationContext | None = None,
+) -> None:
     """
     A CASH refund/void hands physical cash back out of a drawer — if no
     till is open, that cash-out has nowhere to be reconciled against at the
@@ -1682,7 +1842,10 @@ async def _require_open_till_for_cash_reversal(db: AsyncSession, business_id: uu
     # then the refund's own commit races close_till's — whichever commits
     # last silently wins, and the loser's cash movement is reconciled
     # against nothing (F4 fix, Wave 0A verifier).
-    result = await db.execute(
+    # 0058c: the cash leaves the drawer of the till doing the refund (its
+    # header location/register), else the order's own location; a tenant
+    # without locations keeps the single legacy drawer.
+    till_query = (
         select(TillSession)
         .where(
             TillSession.business_id == business_id,
@@ -1690,7 +1853,25 @@ async def _require_open_till_for_cash_reversal(db: AsyncSession, business_id: uu
         )
         .with_for_update()
     )
-    if not result.scalar_one_or_none():
+    if not isinstance(pos_ctx, PosLocationContext):
+        pos_ctx = None
+    claimed = pos_ctx.raw_location_id if pos_ctx is not None else None
+    order_location_id = getattr(order, "location_id", None)
+    if claimed is None and order_location_id is None:
+        # Pre-0058c path, unchanged.
+        drawer = (await db.execute(till_query)).scalar_one_or_none()
+    else:
+        drawer_location_id = (
+            (await validate_location(db, business_id, claimed)).id if claimed else order_location_id
+        )
+        till_query = till_query.where(TillSession.location_id == drawer_location_id)
+        if pos_ctx is not None and pos_ctx.register_name:
+            till_query = till_query.where(TillSession.register_name == pos_ctx.register_name)
+        drawer = (await db.execute(
+            till_query.order_by(TillSession.opened_at.desc()).limit(1))).scalars().first()
+        if drawer is not None:
+            order.refund_till_session_id = drawer.id
+    if drawer is None:
         raise AppError(
             "TILL_NOT_OPEN",
             "A cash refund or void requires an open till session so the "
@@ -1708,6 +1889,7 @@ async def refund_pos_order(
     body: POSRefundRequest,
     user: AuthUser = Depends(require_owner_or_manager),
     db: AsyncSession = Depends(get_db),
+    pos_ctx: PosLocationContext = Depends(pos_location_context),
 ):
     """
     Refund a paid POS sale (full or partial). No external payment provider
@@ -1718,7 +1900,7 @@ async def refund_pos_order(
     above the staff limit.
     """
     order = await _load_pos_order_for_reversal(db, user.business_id, order_id)
-    await _require_open_till_for_cash_reversal(db, user.business_id, order)
+    await _require_open_till_for_cash_reversal(db, user.business_id, order, pos_ctx)
 
     amount_cents = body.amount_cents or order.total_cents
     if amount_cents > order.total_cents:
@@ -1840,6 +2022,7 @@ async def void_pos_order(
     body: POSVoidRequest,
     user: AuthUser = Depends(require_owner_or_manager),
     db: AsyncSession = Depends(get_db),
+    pos_ctx: PosLocationContext = Depends(pos_location_context),
 ):
     """
     Void a mis-rung POS sale — a full reversal distinct from a refund in
@@ -1848,7 +2031,7 @@ async def void_pos_order(
     than REFUNDED so reporting can tell the two apart. OWNER/MANAGER only.
     """
     order = await _load_pos_order_for_reversal(db, user.business_id, order_id)
-    await _require_open_till_for_cash_reversal(db, user.business_id, order)
+    await _require_open_till_for_cash_reversal(db, user.business_id, order, pos_ctx)
 
     # Always a full reversal, so the cash portion is unambiguous — unlike a
     # partial refund, there's no "which method's money is this" question
@@ -2008,28 +2191,93 @@ async def request_pos_receipt(
 
 
 # ── Till (cash-up) ───────────────────────────────────────────────────────────
+#
+# 0058c: a "till session" is now one REGISTER session. A tenant without
+# locations keeps exactly one OPEN session per business (legacy index); a
+# multi-location tenant has one OPEN session per (location, register_name).
+# Opening and closing need no manager approval (owner brief 2026-12-16);
+# every close is audited with who/when/expected/counted/over-short.
+
+async def _location_names(db: AsyncSession, business_id: uuid.UUID, ids) -> dict:
+    ids = {i for i in ids if i}
+    if not ids:
+        return {}
+    rows = await db.execute(
+        select(BusinessLocation.id, BusinessLocation.name).where(
+            BusinessLocation.business_id == business_id, BusinessLocation.id.in_(ids)))
+    return {r[0]: r[1] for r in rows.all()}
+
+
+async def _session_response(db: AsyncSession, session: TillSession) -> TillSessionResponse:
+    resp = TillSessionResponse.model_validate(session)
+    if session.location_id:
+        resp.location_name = (await _location_names(db, session.business_id, [session.location_id])).get(
+            session.location_id)
+    return resp
+
+
+async def _load_session_for_mutation(
+    db: AsyncSession, user: AuthUser, session_id: uuid.UUID, pos_ctx: PosLocationContext,
+) -> TillSession:
+    result = await db.execute(
+        select(TillSession)
+        .where(TillSession.id == session_id, TillSession.business_id == user.business_id)
+        .with_for_update()
+    )
+    session = result.scalar_one_or_none()
+    if not session:
+        raise NotFoundError("TillSession", str(session_id))
+    # STAFF may only act on a register of their till's location.
+    await assert_can_mutate_order_location(db, user, session.location_id, pos_ctx)
+    return session
+
 
 @router.get(
     "/till/current", response_model=TillSessionResponse | None,
     dependencies=[Depends(require_pos_enabled)],
 )
 async def get_current_till(
+    location_id: uuid.UUID | None = Query(None),
+    register_name: str | None = Query(None, max_length=64),
     user: AuthUser = Depends(require_staff_or_above),
     db: AsyncSession = Depends(get_db),
+    pos_ctx: PosLocationContext = Depends(pos_location_context),
 ):
     """
-    The business's currently OPEN till session, or null if none — lets the
-    cash-up UI know whether to show "Open Till" or "Close Till" without the
-    client having to remember a session ID across page reloads.
+    The OPEN register session for this till, or null — lets the cash-up UI
+    know whether to show "Open Till" or "Close Till". A multi-location
+    tenant is scoped to the location (query param, else X-Location-Id) and
+    register (query param, else X-Register-Name, else "Main").
     """
-    result = await db.execute(
-        select(TillSession).where(
-            TillSession.business_id == user.business_id,
-            TillSession.status == "OPEN",
+    if not isinstance(pos_ctx, PosLocationContext):  # direct (non-HTTP) callers
+        pos_ctx = PosLocationContext(None, None)
+    location_id = location_id if isinstance(location_id, uuid.UUID) else None
+    register_name = register_name if isinstance(register_name, str) else None
+    loc_raw = location_id or pos_ctx.raw_location_id
+    if not loc_raw:
+        # Pre-0058c path, unchanged.
+        result = await db.execute(
+            select(TillSession).where(
+                TillSession.business_id == user.business_id,
+                TillSession.status == "OPEN",
+            )
         )
+        session = result.scalar_one_or_none()
+        return TillSessionResponse.model_validate(session) if session else None
+    query = select(TillSession).where(
+        TillSession.business_id == user.business_id,
+        TillSession.status == "OPEN",
     )
-    session = result.scalar_one_or_none()
-    return TillSessionResponse.model_validate(session) if session else None
+    if await business_has_locations(db, user.business_id):
+        loc = await validate_location(db, user.business_id, loc_raw, require_active=False)
+        query = query.where(
+            TillSession.location_id == loc.id,
+            TillSession.register_name == (register_name or pos_ctx.register_name or "Main"),
+        )
+    elif await business_has_locations(db, user.business_id):
+        query = query.where(TillSession.location_id.is_(None))
+    session = (await db.execute(query.order_by(TillSession.opened_at.desc()).limit(1))).scalars().first()
+    return await _session_response(db, session) if session else None
 
 
 @router.post(
@@ -2040,71 +2288,258 @@ async def open_till(
     body: TillOpenRequest,
     user: AuthUser = Depends(require_staff_or_above),
     db: AsyncSession = Depends(get_db),
+    pos_ctx: PosLocationContext = Depends(pos_location_context),
 ):
-    existing = await db.execute(
-        select(TillSession).where(
-            TillSession.business_id == user.business_id,
-            TillSession.status == "OPEN",
+    if not isinstance(pos_ctx, PosLocationContext):  # direct (non-HTTP) callers
+        pos_ctx = PosLocationContext(None, None)
+    location_id = await resolve_sale_location(db, user.business_id, body.location_id, pos_ctx)
+    if location_id is None:
+        # Pre-0058c path, unchanged (one till per business).
+        existing = await db.execute(
+            select(TillSession).where(
+                TillSession.business_id == user.business_id,
+                TillSession.status == "OPEN",
+            )
         )
+        if existing.scalar_one_or_none():
+            raise AppError("TILL_ALREADY_OPEN", "A till session is already open for this business", 409)
+
+        session = TillSession(
+            business_id=user.business_id,
+            opened_by_user_id=user.user_id,
+            opening_float_cents=body.opening_float_cents,
+            status="OPEN",
+        )
+        db.add(session)
+        # The SELECT above is a friendly pre-check for the common (non-racing)
+        # case — the actual guarantee is `uq_till_sessions_one_open_per_business`
+        # (migration 0032). Two simultaneous opens can both pass that pre-check;
+        # the loser's commit then raises IntegrityError here instead of a 500.
+        try:
+            await db.commit()
+        except IntegrityError as exc:
+            await db.rollback()
+            if (_is_unique_violation(exc, "uq_till_sessions_one_open_per_business")
+                    or _is_unique_violation(exc, "uq_till_sessions_one_open_legacy")):
+                raise AppError("TILL_ALREADY_OPEN", "A till is already open.", 409)
+            raise
+        await db.refresh(session)
+        return TillSessionResponse.model_validate(session)
+    register_name = ((body.register_name or pos_ctx.register_name or "Main").strip() or "Main")[:64]
+    if location_id is not None and user.role not in ("OWNER", "MANAGER"):
+        # Staff open a register only at the location their till is bound to.
+        header = pos_ctx.raw_location_id
+        if header and str(location_id) != str(header):
+            raise AppError("LOCATION_MISMATCH", "This till is bound to another location", 403)
+
+    existing_q = select(TillSession).where(
+        TillSession.business_id == user.business_id,
+        TillSession.status == "OPEN",
     )
-    if existing.scalar_one_or_none():
-        raise AppError("TILL_ALREADY_OPEN", "A till session is already open for this business", 409)
+    if location_id is None:
+        existing_q = existing_q.where(TillSession.location_id.is_(None))
+    else:
+        existing_q = existing_q.where(
+            TillSession.location_id == location_id, TillSession.register_name == register_name)
+    if (await db.execute(existing_q.limit(1))).scalars().first():
+        raise AppError("TILL_ALREADY_OPEN", "A till session is already open for this register", 409)
 
     session = TillSession(
         business_id=user.business_id,
         opened_by_user_id=user.user_id,
         opening_float_cents=body.opening_float_cents,
         status="OPEN",
+        location_id=location_id,
+        register_name=register_name,
     )
     db.add(session)
-    # The SELECT above is a friendly pre-check for the common (non-racing)
-    # case — the actual guarantee is `uq_till_sessions_one_open_per_business`
-    # (migration 0032). Two simultaneous opens can both pass that pre-check;
-    # the loser's commit then raises IntegrityError here instead of a 500.
+    db.add(AuditEvent(
+        scope=AuditScope.BUSINESS.value, business_id=user.business_id, actor_user_id=user.user_id,
+        action="pos.till.opened", target_type="till_session", target_id=session.id,
+        diff_json={"opening_float_cents": body.opening_float_cents,
+                   "location_id": str(location_id) if location_id else None,
+                   "register_name": register_name},
+    ))
+    # The SELECT above is a friendly pre-check; the guarantee is the partial
+    # unique indexes (0058c). A racing loser gets 409, not a 500.
     try:
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()
-        if _is_unique_violation(exc, "uq_till_sessions_one_open_per_business"):
+        if (_is_unique_violation(exc, "uq_till_sessions_one_open_legacy")
+                or _is_unique_violation(exc, "uq_till_sessions_one_open_per_register")
+                or _is_unique_violation(exc, "uq_till_sessions_one_open_per_business")):
             raise AppError("TILL_ALREADY_OPEN", "A till is already open.", 409)
         raise
     await db.refresh(session)
-    return TillSessionResponse.model_validate(session)
+    return await _session_response(db, session)
+
+
+async def _compute_session_totals(db: AsyncSession, session: TillSession) -> dict:
+    """Everything a close needs, scoped to THIS register session."""
+    # Cash/card/other collected, from allocations stamped with this session
+    # (every order since 0055 has >= 1), plus legacy orders with none.
+    alloc_rows = (await db.execute(
+        select(POSPaymentAllocation.payment_method, func.coalesce(func.sum(POSPaymentAllocation.amount_cents), 0))
+        .where(POSPaymentAllocation.till_session_id == session.id)
+        .group_by(POSPaymentAllocation.payment_method)
+    )).all()
+    by_method: dict[str, int] = {m: int(t or 0) for m, t in alloc_rows}
+    legacy_rows = (await db.execute(
+        select(Order.payment_method, Order.total_cents)
+        .outerjoin(POSPaymentAllocation, POSPaymentAllocation.order_id == Order.id)
+        .where(
+            Order.till_session_id == session.id,
+            Order.payment_status.in_(["PAID", "REFUNDED", "PARTIALLY_REFUNDED", "VOIDED"]),
+            POSPaymentAllocation.id.is_(None),
+        )
+    )).all()
+    for method, total in legacy_rows:
+        by_method[method or "OTHER"] = by_method.get(method or "OTHER", 0) + int(total or 0)
+    cash_sales = by_method.get("CASH", 0)
+    card_sales = by_method.get("CARD", 0)
+    other_sales = sum(v for k, v in by_method.items() if k not in ("CASH", "CARD"))
+
+    # Cash refunds paid out of THIS drawer (0058c stamps refund_till_session_id).
+    stamped = (await db.execute(
+        select(func.coalesce(func.sum(Order.refund_cash_cents), 0)).where(
+            Order.business_id == session.business_id,
+            Order.refund_till_session_id == session.id,
+            Order.refund_cash_cents.is_not(None),
+        )
+    )).scalar_one()
+    cash_refunds = int(stamped or 0)
+    if session.location_id is None:
+        # Legacy (pre-0058c, unstamped) refunds: the old rule, valid because
+        # a tenant without locations has only one drawer.
+        legacy = (await db.execute(
+            select(func.coalesce(func.sum(Order.refund_cash_cents), 0)).where(
+                Order.business_id == session.business_id,
+                Order.payment_status.in_(["REFUNDED", "PARTIALLY_REFUNDED", "VOIDED"]),
+                Order.refund_cash_cents.is_not(None),
+                Order.refund_till_session_id.is_(None),
+                Order.refunded_at >= session.opened_at,
+            )
+        )).scalar_one()
+        cash_refunds += int(legacy or 0)
+
+    move_rows = (await db.execute(
+        select(TillCashMovement.kind, func.coalesce(func.sum(TillCashMovement.amount_cents), 0),
+               func.count(TillCashMovement.id))
+        .where(TillCashMovement.till_session_id == session.id)
+        .group_by(TillCashMovement.kind)
+    )).all()
+    moves = {k: (int(a or 0), int(c or 0)) for k, a, c in move_rows}
+    cash_in = moves.get("CASH_IN", (0, 0))[0]
+    cash_out = moves.get("CASH_OUT", (0, 0))[0]
+    drawer_opens = moves.get("DRAWER_OPEN", (0, 0))[1]
+
+    order_count = (await db.execute(
+        select(func.count(Order.id)).where(Order.till_session_id == session.id))).scalar_one()
+    custom_lines = (await db.execute(
+        select(func.count(OrderItem.id)).join(Order, Order.id == OrderItem.order_id).where(
+            Order.till_session_id == session.id, OrderItem.is_custom.is_(True))
+    )).scalar_one()
+    return {
+        "cash_sales_cents": cash_sales,
+        "card_sales_cents": card_sales,
+        "other_sales_cents": other_sales,
+        "cash_refunds_cents": cash_refunds,
+        "cash_in_cents": cash_in,
+        "cash_out_cents": cash_out,
+        "drawer_opens": drawer_opens,
+        "order_count": int(order_count or 0),
+        "custom_line_count": int(custom_lines or 0),
+    }
+
+
+async def _legacy_close_role_gate(
+    session_id: uuid.UUID,
+    user: AuthUser = Depends(require_staff_or_above),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    """A register without a location (every tenant without locations) keeps
+    the pre-0058c rule: closing needs OWNER/MANAGER sign-off. Location
+    registers may be closed by any staff member (owner brief 2026-12-16)."""
+    if user.role in ("OWNER", "MANAGER"):
+        return
+    loc = (await db.execute(select(TillSession.location_id).where(
+        TillSession.id == session_id, TillSession.business_id == user.business_id))).first()
+    if loc is not None and loc[0] is None:
+        raise HTTPException(status_code=403, detail={
+            "code": "INSUFFICIENT_ROLE",
+            "message": f"Required role: OWNER, MANAGER. Your role: {user.role}",
+        })
 
 
 @router.post(
     "/till/{session_id}/close", response_model=TillSessionResponse,
-    dependencies=[Depends(require_pos_enabled)],
+    dependencies=[Depends(require_pos_enabled), Depends(_legacy_close_role_gate)],
 )
 async def close_till(
     session_id: uuid.UUID,
     body: TillCloseRequest,
-    user: AuthUser = Depends(require_owner_or_manager),
+    user: AuthUser = Depends(require_staff_or_above),
     db: AsyncSession = Depends(get_db),
+    pos_ctx: PosLocationContext = Depends(pos_location_context),
 ):
     """
-    Manager/owner sign-off required to close — a cashier cannot approve
-    their own cash-up. Closing is a one-way transition; an already-closed
-    session is rejected rather than silently re-mutated.
+    Close a register: counted cash vs expected (float + cash sales + cash in
+    - cash out - cash refunds). Any staff member may close (0058c, owner
+    brief: no manager approval); approved_by_user_id stays NULL unless an
+    owner/manager closed it. One-way: a CLOSED session is never re-mutated.
+    Locked FOR UPDATE so a concurrent checkout (which locks the same row in
+    `_get_open_till`) cannot attach a sale after the totals are taken.
     """
-    # Locked FOR UPDATE so a checkout that's mid-transaction against this
-    # same till row (`_get_open_till` also locks it) can't attach a sale to
-    # this session after its totals have already been computed below — one
-    # of the two commits simply waits for the other's lock to release.
-    result = await db.execute(
-        select(TillSession)
-        .where(
-            TillSession.id == session_id,
-            TillSession.business_id == user.business_id,
-        )
-        .with_for_update()
-    )
-    session = result.scalar_one_or_none()
-    if not session:
-        raise NotFoundError("TillSession", str(session_id))
+    if not isinstance(pos_ctx, PosLocationContext):  # direct (non-HTTP) callers
+        pos_ctx = PosLocationContext(None, None)
+    session = await _load_session_for_mutation(db, user, session_id, pos_ctx)
     if session.status != "OPEN":
         raise AppError("TILL_ALREADY_CLOSED", "This till session has already been closed", 422)
+    if session.location_id is None:
+        return await _close_legacy_till(db, user, session, body)
 
+    totals = await _compute_session_totals(db, session)
+    expected = compute_expected_cash_cents(
+        session.opening_float_cents, totals["cash_sales_cents"], totals["cash_refunds_cents"],
+        cash_in_cents=totals["cash_in_cents"], cash_out_cents=totals["cash_out_cents"],
+    )
+    variance = compute_variance_cents(expected, body.counted_cash_cents)
+    summary = {**totals, "opening_float_cents": session.opening_float_cents,
+               "expected_cash_cents": expected, "counted_cash_cents": body.counted_cash_cents,
+               "variance_cents": variance}
+
+    session.status = "CLOSED"
+    session.closed_by_user_id = user.user_id
+    session.approved_by_user_id = user.user_id if user.role in ("OWNER", "MANAGER") else None
+    session.closed_at = datetime.now(timezone.utc)
+    session.expected_cash_cents = expected
+    session.counted_cash_cents = body.counted_cash_cents
+    session.variance_cents = variance
+    session.notes = body.notes
+    session.closing_summary = summary
+
+    db.add(AuditEvent(
+        scope=AuditScope.BUSINESS.value,
+        business_id=user.business_id,
+        actor_user_id=user.user_id,
+        action="pos.till.closed",
+        target_type="till_session",
+        target_id=session.id,
+        diff_json={**summary, "location_id": str(session.location_id) if session.location_id else None,
+                   "register_name": session.register_name, "closed_by_role": user.role},
+    ))
+
+    await db.commit()
+    await db.refresh(session)
+    response = await _session_response(db, session)
+    response.cash_sales_cents = totals["cash_sales_cents"]
+    response.cash_refunds_cents = totals["cash_refunds_cents"]
+    return response
+
+
+async def _close_legacy_till(db: AsyncSession, user: AuthUser, session: TillSession, body: TillCloseRequest):
+    """Pre-0058c close arithmetic, verbatim, for sessions without a location."""
     # Split payments (migration 0055): every order created after this
     # migration gets >= 1 pos_payment_allocations row, including an
     # ordinary single-CASH sale — so cash collected is summed from
@@ -2201,56 +2636,198 @@ async def close_till(
     return response
 
 
+async def _add_cash_movement(
+    db: AsyncSession, user: AuthUser, session: TillSession, *, kind: str, amount_cents: int,
+    reason: str | None, idempotency_key: str | None,
+) -> TillCashMovement:
+    if idempotency_key:
+        existing = (await db.execute(select(TillCashMovement).where(
+            TillCashMovement.business_id == user.business_id,
+            TillCashMovement.idempotency_key == idempotency_key,
+        ))).scalar_one_or_none()
+        if existing:
+            if existing.till_session_id != session.id or existing.kind != kind:
+                raise AppError("IDEMPOTENCY_KEY_REUSED", "This key was already used for another entry", 409)
+            return existing
+    if session.status != "OPEN":
+        raise AppError("TILL_NOT_OPEN", "This register is closed", 409)
+    if session.location_id is None:
+        # Cash in/out and drawer audit ship with location registers (0058c);
+        # a tenant without locations keeps today's till unchanged.
+        raise AppError("REGISTER_NOT_LOCATED", "Cash movements need a location register", 409)
+    movement = TillCashMovement(
+        business_id=user.business_id, till_session_id=session.id, location_id=session.location_id,
+        kind=kind, amount_cents=amount_cents, reason=reason, created_by_user_id=user.user_id,
+        idempotency_key=idempotency_key,
+    )
+    db.add(movement)
+    db.add(AuditEvent(
+        scope=AuditScope.BUSINESS.value, business_id=user.business_id, actor_user_id=user.user_id,
+        action=f"pos.till.{kind.lower()}", target_type="till_session", target_id=session.id,
+        diff_json={"amount_cents": amount_cents, "reason": reason,
+                   "location_id": str(session.location_id) if session.location_id else None,
+                   "register_name": session.register_name},
+    ))
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        if idempotency_key and _is_unique_violation(exc, "uq_till_cash_movements_business_id_idempotency_key"):
+            return (await db.execute(select(TillCashMovement).where(
+                TillCashMovement.business_id == user.business_id,
+                TillCashMovement.idempotency_key == idempotency_key))).scalar_one()
+        raise
+    await db.refresh(movement)
+    return movement
+
+
+@router.post(
+    "/till/{session_id}/cash-movements", response_model=TillCashMovementResponse, status_code=201,
+    dependencies=[Depends(require_pos_enabled)],
+)
+async def add_till_cash_movement(
+    session_id: uuid.UUID,
+    body: TillCashMovementRequest,
+    user: AuthUser = Depends(require_staff_or_above),
+    db: AsyncSession = Depends(get_db),
+    pos_ctx: PosLocationContext = Depends(pos_location_context),
+):
+    """Cash paid in / out of an OPEN register (counted in the close)."""
+    if not isinstance(pos_ctx, PosLocationContext):  # direct (non-HTTP) callers
+        pos_ctx = PosLocationContext(None, None)
+    session = await _load_session_for_mutation(db, user, session_id, pos_ctx)
+    movement = await _add_cash_movement(
+        db, user, session, kind=body.kind, amount_cents=body.amount_cents,
+        reason=body.reason.strip(), idempotency_key=body.idempotency_key)
+    return TillCashMovementResponse.model_validate(movement)
+
+
+@router.get(
+    "/till/{session_id}/cash-movements", response_model=list[TillCashMovementResponse],
+    dependencies=[Depends(require_pos_enabled)],
+)
+async def list_till_cash_movements(
+    session_id: uuid.UUID,
+    user: AuthUser = Depends(require_staff_or_above),
+    db: AsyncSession = Depends(get_db),
+):
+    session = await require_owned(db, TillSession, session_id, user.business_id, label="TillSession")
+    rows = (await db.execute(
+        select(TillCashMovement).where(
+            TillCashMovement.business_id == user.business_id,
+            TillCashMovement.till_session_id == session.id,
+        ).order_by(TillCashMovement.created_at)
+    )).scalars().all()
+    names = await _staff_names(db, user.business_id, {r.created_by_user_id for r in rows})
+    out = []
+    for r in rows:
+        item = TillCashMovementResponse.model_validate(r)
+        item.created_by_name = names.get(r.created_by_user_id)
+        out.append(item)
+    return out
+
+
+@router.post(
+    "/till/{session_id}/drawer-open", response_model=TillCashMovementResponse, status_code=201,
+    dependencies=[Depends(require_pos_enabled)],
+)
+async def record_drawer_open(
+    session_id: uuid.UUID,
+    body: DrawerOpenRequest,
+    user: AuthUser = Depends(require_staff_or_above),
+    db: AsyncSession = Depends(get_db),
+    pos_ctx: PosLocationContext = Depends(pos_location_context),
+):
+    """Audit a manual cash-drawer opening (no sale). Records staff, location,
+    register and time; does not open any hardware."""
+    if not isinstance(pos_ctx, PosLocationContext):  # direct (non-HTTP) callers
+        pos_ctx = PosLocationContext(None, None)
+    session = await _load_session_for_mutation(db, user, session_id, pos_ctx)
+    movement = await _add_cash_movement(
+        db, user, session, kind="DRAWER_OPEN", amount_cents=0,
+        reason=body.reason.strip(), idempotency_key=body.idempotency_key)
+    return TillCashMovementResponse.model_validate(movement)
+
+
+@router.post(
+    "/drawer-events", response_model=TillCashMovementResponse, status_code=201,
+    dependencies=[Depends(require_pos_enabled)],
+)
+async def record_drawer_event(
+    body: DrawerEventRequest,
+    user: AuthUser = Depends(require_staff_or_above),
+    db: AsyncSession = Depends(get_db),
+    pos_ctx: PosLocationContext = Depends(pos_location_context),
+):
+    """The printing module's DrawerAuditSink endpoint (pos-hooks.ts):
+    {reason, location_id, register_id, client_event_id}. Staff/time from the
+    JWT and clock, business from the JWT. register_id may be the till
+    session id or the register name. Needs an OPEN register."""
+    if not isinstance(pos_ctx, PosLocationContext):  # direct (non-HTTP) callers
+        pos_ctx = PosLocationContext(None, None)
+    session = None
+    if body.register_id:
+        try:
+            sid = uuid.UUID(body.register_id)
+        except ValueError:
+            sid = None
+        if sid is not None:
+            session = (await db.execute(select(TillSession).where(
+                TillSession.id == sid, TillSession.business_id == user.business_id))).scalar_one_or_none()
+    if session is None:
+        loc_id = await resolve_sale_location(db, user.business_id, body.location_id, pos_ctx)
+        reg = body.register_id if body.register_id and session is None and not _looks_uuid(body.register_id) \
+            else pos_ctx.register_name
+        session = await _get_open_till(db, user.business_id, loc_id, reg if loc_id else None)
+    session = await _load_session_for_mutation(db, user, session.id, pos_ctx)
+    movement = await _add_cash_movement(
+        db, user, session, kind="DRAWER_OPEN", amount_cents=0,
+        reason=body.reason.strip(), idempotency_key=body.client_event_id)
+    return TillCashMovementResponse.model_validate(movement)
+
+
+def _looks_uuid(value: str) -> bool:
+    try:
+        uuid.UUID(value)
+        return True
+    except ValueError:
+        return False
+
+
+async def _staff_names(db: AsyncSession, business_id: uuid.UUID, user_ids) -> dict:
+    user_ids = {u for u in user_ids if u}
+    if not user_ids:
+        return {}
+    rows = (await db.execute(select(BusinessUser).where(
+        BusinessUser.business_id == business_id, BusinessUser.id.in_(user_ids)))).scalars().all()
+    return {bu.id: (bu.staff_name or bu.email or "Unknown") for bu in rows}
+
+
 @router.get(
     "/till/sessions", response_model=list[TillSessionHistoryEntry],
     dependencies=[Depends(require_pos_enabled)],
 )
 async def list_till_sessions(
     limit: int = Query(50, ge=1, le=200),
+    location_id: uuid.UUID | None = Query(None, description="0058c: one location's registers"),
     user: AuthUser = Depends(require_owner_or_manager),
     db: AsyncSession = Depends(get_db),
 ):
     """
     Cash-up history, newest first — owner/manager only, because a variance is
-    a statement about a named cashier's drawer and is not every cashier's
-    business to browse.
-
-    Read-only by construction. A closed session is never mutated (close is a
-    one-way transition enforced in close_till), so this is the durable record
-    of who opened the drawer, what was expected, what was counted, and by how
-    much the two differed.
+    a statement about a named cashier's drawer. Read-only: a closed session
+    is never mutated, so this is the durable reconciliation record.
     """
-    rows = (
-        (
-            await db.execute(
-                select(TillSession)
-                .where(TillSession.business_id == user.business_id)
-                .order_by(TillSession.opened_at.desc())
-                .limit(limit)
-            )
-        )
-        .scalars()
-        .all()
-    )
+    location_id = location_id if isinstance(location_id, uuid.UUID) else None
+    query = select(TillSession).where(TillSession.business_id == user.business_id)
+    if location_id is not None:
+        query = query.where(TillSession.location_id == location_id)
+    rows = (await db.execute(query.order_by(TillSession.opened_at.desc()).limit(limit))).scalars().all()
 
-    # Resolve staff names in one query rather than per row.
-    user_ids = {s.opened_by_user_id for s in rows if s.opened_by_user_id}
-    user_ids |= {s.closed_by_user_id for s in rows if s.closed_by_user_id}
-    names: dict[uuid.UUID, str] = {}
-    if user_ids:
-        for bu in (
-            (
-                await db.execute(
-                    select(BusinessUser).where(
-                        BusinessUser.business_id == user.business_id,
-                        BusinessUser.id.in_(user_ids),
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        ):
-            names[bu.id] = bu.staff_name or bu.email or "Unknown"
+    names = await _staff_names(
+        db, user.business_id,
+        {s.opened_by_user_id for s in rows} | {s.closed_by_user_id for s in rows})
+    loc_names = await _location_names(db, user.business_id, {s.location_id for s in rows})
 
     return [
         TillSessionHistoryEntry(
@@ -2264,6 +2841,11 @@ async def list_till_sessions(
             closed_at=s.closed_at,
             opened_by_name=names.get(s.opened_by_user_id) if s.opened_by_user_id else None,
             closed_by_name=names.get(s.closed_by_user_id) if s.closed_by_user_id else None,
+            location_id=s.location_id,
+            location_name=loc_names.get(s.location_id),
+            register_name=s.register_name or "Main",
+            notes=s.notes,
+            closing_summary=s.closing_summary,
         )
         for s in rows
     ]
