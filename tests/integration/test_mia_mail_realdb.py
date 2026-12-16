@@ -497,3 +497,30 @@ async def test_interrupted_send_is_not_resent_and_needs_a_person_to_requeue(db, 
     await engine.send_due(db, st, out, max(later, utc_now()) + timedelta(seconds=1))      # requeue is due "now" (wall clock)
     await db.refresh(row)
     assert row.status == "SENT" and len(out.sent) == 1 and row.last_error is None
+
+
+async def test_pilot_list_limits_live_customer_mail_but_not_founder_notices(db, clean):
+    class Live:
+        simulated = False
+
+        def __init__(self):
+            self.sent = []
+
+        async def send(self, msg):
+            self.sent.append(msg)
+    st = settings(MIA_DAILY_SUMMARY_HOUR=23, MIA_PILOT_RECIPIENTS="tester@nextgenintelligence.co.za, @pilot.example.co.za")
+    rows = [engine.queue(db, st, kind="REPLY", to=to, subject="Re: hi", body="Hi, I'm Mia, an AI assistant.", thread=None,
+                         requires_approval=False, due=NOW, simulated=False)
+            for to in ("tester@nextgenintelligence.co.za", "a@pilot.example.co.za", "thandi@example.co.za", "x@notpilot.example.co.za.evil")]
+    founder = engine.queue(db, st, kind="FOUNDER_NOTIFICATION", to="info@nextgenintelligence.co.za", subject="Mia: escalation",
+                           body="An e-mail needs a person.", thread=None, requires_approval=False, due=NOW, simulated=False)
+    await db.commit()
+    out = Live()
+    await engine.send_due(db, st, out, NOW)
+    assert sorted(m["To"] for m in out.sent) == ["a@pilot.example.co.za", "info@nextgenintelligence.co.za", "tester@nextgenintelligence.co.za"]
+    await db.refresh(founder)
+    assert founder.status == "SENT"
+    for r in rows:
+        await db.refresh(r)
+    assert [r.status for r in rows] == ["SENT", "SENT", "CANCELLED", "CANCELLED"]
+    assert engine.pilot_allows(settings(MIA_PILOT_RECIPIENTS=""), "anyone@example.co.za")

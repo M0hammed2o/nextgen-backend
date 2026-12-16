@@ -32,10 +32,40 @@ Flags (all off): `MIA_RESEARCH_LIVE`, `MIA_RESEARCH_DISCOVERY`, `MIA_OSM_EXTRACT
 
 ## To switch discovery on (owner)
 
-1. Build the extract with the four steps at the top of `scripts/mia_osm_extract.py` (download about 1 GB of free data; `osmium` is free software). Commit the resulting JSON, or place it at a path the service can read.
+1. Build the extract on the Mac Mini, following the section below. `osmium` is free software. Commit the resulting JSON, or place it at a path the service can read.
 
    *Likely:* a few thousand rows, under 2 MB. This has not been measured, because the extract has not been built yet.
 2. Set `MIA_RESEARCH_LIVE=true`, `MIA_RESEARCH_DISCOVERY=true` and `MIA_OSM_EXTRACT_PATH=<path>`.
 3. On the dashboard, choose the sectors, keep the region set to KZN, and switch research on.
 
 ODbL share-alike applies only if a derived database is used publicly. Mia's research tables are internal, and must not be published.
+
+
+## Building the KZN extract on the M4 Mac Mini (added 2026-12-16; nothing has been downloaded yet)
+
+**Size, Verified 2026-12-16 with an HTTP HEAD request:** `https://download.geofabrik.de/africa/south-africa-latest.osm.pbf` redirects to `south-africa-261215.osm.pbf`, which is **426,136,797 bytes (about 406 MiB)**. It was last modified 16 Dec 2026. Geofabrik's South Africa page lists **no KwaZulu-Natal sub-extract**, so the national file is downloaded once and KZN is cut out locally. Licence: ODbL 1.0, as stated on the Geofabrik page.
+
+**Storage on the external SSD:** about 0.43 GB for the download plus a few hundred MB of intermediates. That figure is *Likely*: the KZN clip is a fraction of the national file, but it has not been measured. Budget **2 GB free**. Memory: osmium streams the file, and 24 GB is far more than this needs (*Likely*). The download takes a few minutes on a typical fibre line.
+
+```sh
+brew install osmium-tool                        # free
+cd /Volumes/<SSD>/mia-osm
+curl -L -o south-africa.osm.pbf https://download.geofabrik.de/africa/south-africa-latest.osm.pbf
+osmium extract -b 28.8,-31.1,32.9,-26.8 south-africa.osm.pbf -o kzn.osm.pbf      # KZN bounding box (research.PROVINCE_BBOX)
+osmium tags-filter kzn.osm.pbf <tag list from scripts/mia_osm_extract.py step 2> -o mia-filtered.osm.pbf
+osmium export mia-filtered.osm.pbf -f geojsonseq --add-unique-id=type_id -o mia.geojsonseq
+python scripts/mia_osm_extract.py mia.geojsonseq mia_osm_extract_kzn.json        # keeps only named businesses with a website
+```
+
+The bounding box is a rectangle, so it also catches edges of neighbouring provinces. Mia's area order (Durban, Westville, Pinetown, Umhlanga and Pietermaritzburg, then the rest of KZN) still applies when candidates are drawn.
+
+**How the file reaches production:** production must not depend on the Mac Mini. The Mac Mini only *produces* the file. Recommended: commit `mia_osm_extract_kzn.json` (measure its size first; it is *Likely* under 2 MB) to the private backend repo through a reviewed PR, and set `MIA_OSM_EXTRACT_PATH` to it. Refresh it monthly with a new PR. If the Mac Mini is off, production keeps the last committed extract. The repo must stay private, because publishing the derived data would trigger ODbL share-alike.
+
+**Supplementary sources:**
+- Industry associations, public directories and a business's own website are used only as single URLs that a person adds through "Research a website" (`POST /research/companies`). No directory is crawled in bulk unless its terms have been read and allow it.
+- Every candidate, from any source, still has to be confirmed by the business's own website.
+
+**Research is not outreach:**
+- A discovered business is a research *candidate*, nothing more.
+- Promoting a candidate to a lead creates a lead with no lawful basis. Contacting that lead still needs a recorded consent or another lawful basis under POPIA, which the eligibility checks enforce.
+- Public contact details never count as consent.

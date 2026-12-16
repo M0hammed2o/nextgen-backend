@@ -377,6 +377,18 @@ def build_message(settings, row: MiaEmailOutbox) -> EmailMessage:
     return msg
 
 
+
+def pilot_allows(settings, to: str | None) -> bool:
+    """True when no pilot list is configured, or `to` is on it (exact address or @domain)."""
+    raw = (getattr(settings, "MIA_PILOT_RECIPIENTS", "") or "").strip()
+    if not raw:
+        return True
+    addr = (to or "").strip().lower()
+    for item in (x.strip().lower() for x in raw.split(",")):
+        if item and (addr == item or (item.startswith("@") and addr.endswith(item))):
+            return True
+    return False
+
 SEND_STARTED = "send started"      # set (and committed) immediately before a customer e-mail is handed to the server
 UNCERTAIN = "delivery uncertain: the send was interrupted after reaching the mail server; check Sent before re-queueing"
 
@@ -435,6 +447,11 @@ async def send_due(db: AsyncSession, settings, sender: Sender, now: datetime, cl
                 continue
         if r.kind in CUSTOMER_KINDS:
             to = identity.dec(r.to_enc)
+            if not sender.simulated and not pilot_allows(settings, to):
+                r.status, r.last_error = "CANCELLED", "pilot: recipient is not on MIA_PILOT_RECIPIENTS"
+                out["blocked"] += 1
+                await db.commit()
+                continue
             if await suppression_for(db, email=to, phone=None):
                 r.status, r.last_error = "CANCELLED", "on the do-not-contact list at send time"
                 out["blocked"] += 1

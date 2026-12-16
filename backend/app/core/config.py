@@ -172,6 +172,9 @@ class Settings(BaseSettings):
     MIA_IMAP_USERNAME: str = ""
     MIA_IMAP_PASSWORD: str = ""
     MIA_AUTO_SEND_CATEGORIES: str = ""
+    # Internal pilot: when set (comma-separated addresses and/or @domains), a LIVE sender delivers customer-facing mail
+    # ONLY to these recipients; anything else is cancelled at send time. Founder notifications are unaffected.
+    MIA_PILOT_RECIPIENTS: str = ""
     # LIVE e-mail campaigns (campaign_mail.py, 0058h): needs this AND MIA_EMAIL_LIVE, plus a super-admin authorisation
     # of each campaign's exact copy, plus the final pre-send check. Off until the owner approves a live campaign.
     MIA_CAMPAIGNS_LIVE: bool = False
