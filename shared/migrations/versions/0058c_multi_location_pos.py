@@ -48,8 +48,12 @@ def upgrade() -> None:
     op.create_foreign_key(
         "fk_stock_movements_location_id_business_locations", "stock_movements",
         "business_locations", ["location_id"], ["id"], ondelete="SET NULL")
-    op.create_index("ix_stock_movements_business_location_ingredient", "stock_movements",
-                    ["business_id", "location_id", "ingredient_id"])
+    # stock_movements is append-only and large: build CONCURRENTLY (no write
+    # lock) outside the migration transaction; re-runnable via IF NOT EXISTS.
+    with op.get_context().autocommit_block():
+        op.create_index("ix_stock_movements_business_location_ingredient", "stock_movements",
+                        ["business_id", "location_id", "ingredient_id"],
+                        postgresql_concurrently=True, if_not_exists=True)
 
     op.add_column("till_sessions", sa.Column("location_id", postgresql.UUID(as_uuid=True), nullable=True))
     op.add_column("till_sessions", sa.Column(
@@ -151,6 +155,8 @@ def downgrade() -> None:
     op.drop_column("till_sessions", "register_name")
     op.drop_column("till_sessions", "location_id")
 
-    op.drop_index("ix_stock_movements_business_location_ingredient", table_name="stock_movements")
+    with op.get_context().autocommit_block():
+        op.drop_index("ix_stock_movements_business_location_ingredient", table_name="stock_movements",
+                      postgresql_concurrently=True, if_exists=True)
     op.drop_constraint("fk_stock_movements_location_id_business_locations", "stock_movements", type_="foreignkey")
     op.drop_column("stock_movements", "location_id")

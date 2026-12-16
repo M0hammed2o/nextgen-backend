@@ -98,7 +98,8 @@ def make_pos_order(business_id, total_cents=5000, payment_status="PAID", source=
 def _open_till_result():
     """A truthy FakeResult standing in for `_require_open_till_for_cash_reversal`'s
     "is a till open?" lookup — content doesn't matter, only truthiness."""
-    return FakeResult(scalar=object())
+    import types
+    return FakeResult(scalar=types.SimpleNamespace(id=uuid.uuid4()))  # the drawer the refund is stamped to
 
 
 def _no_till_result():

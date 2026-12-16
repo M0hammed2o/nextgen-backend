@@ -365,7 +365,10 @@ async def test_close_till_refund_query_uses_refunded_at_not_till_session_id():
     refund_query = db.executed_statements[3]
     compiled = str(refund_query.compile(compile_kwargs={"literal_binds": True}))
     assert "refunded_at" in compiled
-    assert "till_session_id" not in compiled
+    # Not scoped by the ORIGINAL sale's till session...
+    assert "orders.till_session_id" not in compiled
+    # ...but a refund stamped to ANOTHER session's drawer is excluded (0058c).
+    assert "refund_till_session_id" in compiled
 
 
 async def test_close_till_same_session_refund_is_not_double_counted():

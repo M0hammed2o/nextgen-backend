@@ -12,6 +12,11 @@ code at 0058a and the rollback bridge build keep running on a DB at 0058b:
 * orders.location_id: nullable FK (ON DELETE SET NULL), NULL for every
   existing and every non-online order.
 
+orders.location_id belongs to the same business: enforced by the application
+(validate_location filters on the JWT business). A composite FK is not added:
+it needs a new unique key on business_locations plus a validated constraint
+on the large orders table; recorded as accepted risk in DATABASE.md.
+
 Rollback note: the bridge build (release/online-ordering-bridge) must carry a
 byte-identical copy of THIS file as well as 0058a, otherwise `alembic upgrade
 head` in start.sh fails with "Can't locate revision" on a DB at 0058b.
@@ -80,11 +85,19 @@ def upgrade() -> None:
         comment="Location the order was placed for (online orders); NULL = business-level"))
     op.create_foreign_key("fk_orders_location_id_business_locations", "orders", "business_locations",
                           ["location_id"], ["id"], ondelete="SET NULL")
-    op.create_index("ix_orders_location_id", "orders", ["location_id"])
+    # orders is the biggest table: build the index CONCURRENTLY (no write lock)
+    # outside the migration transaction. IF NOT EXISTS makes a re-run after a
+    # partial failure safe (a failed CONCURRENTLY build leaves an INVALID
+    # index: drop it by hand before re-running).
+    with op.get_context().autocommit_block():
+        op.create_index("ix_orders_location_id", "orders", ["location_id"],
+                        postgresql_concurrently=True, if_not_exists=True)
 
 
 def downgrade() -> None:
-    op.drop_index("ix_orders_location_id", table_name="orders")
+    with op.get_context().autocommit_block():
+        op.drop_index("ix_orders_location_id", table_name="orders",
+                      postgresql_concurrently=True, if_exists=True)
     op.drop_constraint("fk_orders_location_id_business_locations", "orders", type_="foreignkey")
     op.drop_column("orders", "location_id")
     op.drop_index("ix_business_domains_business_id", table_name="business_domains")

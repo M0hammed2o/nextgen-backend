@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy import update as sa_update
 from sqlalchemy.exc import IntegrityError, MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -40,7 +40,9 @@ from backend.app.inventory.ledger import post_sale_consumption, reverse_sale_con
 from backend.app.pos.pricing import POSAddOnSelection, POSItemInput, resolve_pos_items
 from backend.app.pos.till import compute_expected_cash_cents, compute_variance_cents
 from backend.app.pos.locations import (
+    MAX_CUSTOM_LINE_TOTAL_CENTS,
     MAX_CUSTOM_QUANTITY,
+    MAX_POS_ORDER_SUBTOTAL_CENTS,
     MAX_CUSTOM_UNIT_PRICE_CENTS,
     PosLocationContext,
     assert_can_mutate_order_location,
@@ -929,7 +931,7 @@ async def create_pos_payment_intent(
     # 0058c: with several registers open, use this till's location/register.
     if not isinstance(pos_ctx, PosLocationContext):
         pos_ctx = PosLocationContext(None, None)
-    intent_location_id = await resolve_sale_location(db, user.business_id, None, pos_ctx) \
+    intent_location_id = await resolve_sale_location(db, user.business_id, None, pos_ctx, user) \
         if pos_ctx.raw_location_id else None
     if intent_location_id is not None:
         till_query = till_query.where(TillSession.location_id == intent_location_id)
@@ -1158,7 +1160,7 @@ async def create_pos_order(
 
     # ── 0058c: which location is this sale for? Validated against the JWT's
     #    business; None for a tenant without locations (unchanged path). ──
-    sale_location_id = await resolve_sale_location(db, user.business_id, body.location_id, pos_ctx)
+    sale_location_id = await resolve_sale_location(db, user.business_id, body.location_id, pos_ctx, user)
 
     # ── Till must be open before any sale can be rung up ──────────────────
     till_session = await _get_open_till(
@@ -1241,7 +1243,19 @@ async def create_pos_order(
     if body.custom_items and not business.pos_custom_items_enabled:
         raise AppError("CUSTOM_ITEMS_NOT_ENABLED", "Custom items are not enabled for this business", 409)
     custom_line_totals = [c.unit_price_cents * c.quantity for c in body.custom_items]
+    if any(t > MAX_CUSTOM_LINE_TOTAL_CENTS for t in custom_line_totals):
+        raise AppError(
+            "CUSTOM_LINE_TOO_LARGE",
+            f"A custom line cannot exceed R{MAX_CUSTOM_LINE_TOTAL_CENTS // 100:,}",
+            422,
+        )
     subtotal_cents += sum(custom_line_totals)
+    if subtotal_cents > MAX_POS_ORDER_SUBTOTAL_CENTS:
+        raise AppError(
+            "ORDER_TOTAL_TOO_LARGE",
+            f"An order cannot exceed R{MAX_POS_ORDER_SUBTOTAL_CENTS // 100:,}",
+            422,
+        )
 
     if body.discount_cents > subtotal_cents:
         raise AppError(
@@ -1858,8 +1872,21 @@ async def _require_open_till_for_cash_reversal(
     claimed = pos_ctx.raw_location_id if pos_ctx is not None else None
     order_location_id = getattr(order, "location_id", None)
     if claimed is None and order_location_id is None:
-        # Pre-0058c path, unchanged.
-        drawer = (await db.execute(till_query)).scalar_one_or_none()
+        # Pre-0058c path. Several OPEN registers (multi-location tenant, an
+        # unlocated order, no claimed location) is ambiguous: the caller must
+        # name the register instead of the refund hitting a random drawer or
+        # a MultipleResultsFound 500.
+        try:
+            drawer = (await db.execute(till_query)).scalar_one_or_none()
+        except MultipleResultsFound:
+            raise AppError(
+                "REGISTER_REQUIRED",
+                "More than one register is open - send the register's X-Location-Id / X-Register-Name "
+                "so the cash refund comes out of the right drawer.",
+                409,
+            )
+        if drawer is not None:
+            order.refund_till_session_id = drawer.id
     else:
         drawer_location_id = (
             (await validate_location(db, business_id, claimed)).id if claimed else order_location_id
@@ -2227,8 +2254,12 @@ async def _load_session_for_mutation(
     session = result.scalar_one_or_none()
     if not session:
         raise NotFoundError("TillSession", str(session_id))
-    # STAFF may only act on a register of their till's location.
-    await assert_can_mutate_order_location(db, user, session.location_id, pos_ctx)
+    # STAFF may only act on a register at the location of THEIR OWN open
+    # register (server-side, not the header). A CLOSED register cannot be
+    # mutated by any handler (each rejects it), so the check is skipped there
+    # to keep "already closed" answers and idempotent replays working.
+    if session.status == "OPEN":
+        await assert_can_mutate_order_location(db, user, session.location_id, pos_ctx)
     return session
 
 
@@ -2292,7 +2323,7 @@ async def open_till(
 ):
     if not isinstance(pos_ctx, PosLocationContext):  # direct (non-HTTP) callers
         pos_ctx = PosLocationContext(None, None)
-    location_id = await resolve_sale_location(db, user.business_id, body.location_id, pos_ctx)
+    location_id = await resolve_sale_location(db, user.business_id, body.location_id, pos_ctx, user)
     if location_id is None:
         # Pre-0058c path, unchanged (one till per business).
         existing = await db.execute(
@@ -2593,6 +2624,8 @@ async def _close_legacy_till(db: AsyncSession, user: AuthUser, session: TillSess
             Order.payment_status.in_(["REFUNDED", "PARTIALLY_REFUNDED", "VOIDED"]),
             Order.refund_cash_cents.is_not(None),
             Order.refunded_at >= session.opened_at,
+            # A refund stamped to another register's drawer is not this one's.
+            or_(Order.refund_till_session_id.is_(None), Order.refund_till_session_id == session.id),
         )
     )
     cash_refunds_cents = sum(cash_refund_result.scalars().all())
@@ -2644,7 +2677,8 @@ async def _add_cash_movement(
             TillCashMovement.idempotency_key == idempotency_key,
         ))).scalar_one_or_none()
         if existing:
-            if existing.till_session_id != session.id or existing.kind != kind:
+            if (existing.till_session_id != session.id or existing.kind != kind
+                    or existing.amount_cents != amount_cents or (existing.reason or "") != (reason or "")):
                 raise AppError("IDEMPOTENCY_KEY_REUSED", "This key was already used for another entry", 409)
             return existing
     if session.status != "OPEN":
@@ -2773,7 +2807,7 @@ async def record_drawer_event(
             session = (await db.execute(select(TillSession).where(
                 TillSession.id == sid, TillSession.business_id == user.business_id))).scalar_one_or_none()
     if session is None:
-        loc_id = await resolve_sale_location(db, user.business_id, body.location_id, pos_ctx)
+        loc_id = await resolve_sale_location(db, user.business_id, body.location_id, pos_ctx, user)
         reg = body.register_id if body.register_id and session is None and not _looks_uuid(body.register_id) \
             else pos_ctx.register_name
         session = await _get_open_till(db, user.business_id, loc_id, reg if loc_id else None)

@@ -48,7 +48,10 @@ def _user_from_header(request: Request) -> AuthUser:
     if not biz:
         from backend.app.core.errors import AppError
         raise AppError("UNAUTHORIZED", "no test user", 401)
-    return AuthUser(user_id=STAFF_ID, business_id=uuid.UUID(biz), role=role, token_type="access")
+    uid = STAFF_ID if role == "STAFF" else uuid.UUID(int=9 if role == "OWNER" else 10)
+    if request.headers.get("x-test-user"):
+        uid = uuid.UUID(request.headers["x-test-user"])
+    return AuthUser(user_id=uid, business_id=uuid.UUID(biz), role=role, token_type="access")
 
 
 async def _noop():
@@ -189,7 +192,12 @@ class TestLocationOnSales:
 
     async def test_sale_needs_an_open_register_at_its_own_location(self, client, aicha):
         await _open(client, aicha, aicha["dubai"])
+        # STAFF is bound server-side to the location of their own register.
         r = await client.post("/v1/business/pos/orders", headers=_h(aicha, loc=aicha["summer"]), json=_sale(aicha))
+        assert r.status_code == 403 and r.json()["error"]["code"] == "LOCATION_MISMATCH"
+        # A manager is unrestricted, and then needs an open register at that location.
+        r = await client.post("/v1/business/pos/orders", headers=_h(aicha, "MANAGER", aicha["summer"]),
+                              json=_sale(aicha))
         assert r.status_code == 409 and r.json()["error"]["code"] == "TILL_NOT_OPEN"
 
 
@@ -214,7 +222,9 @@ class TestCrossLocationMutation:
         r = await client.post(f"/v1/business/orders/{order['id']}/status",
                               headers=_h(aicha, "STAFF"), json={"status": "IN_PROGRESS"})
         assert r.status_code == 403
-        # Own location: allowed. Manager elsewhere: allowed.
+        # Own location (the staff user has their own register there): allowed.
+        # Manager elsewhere: allowed.
+        await _open(client, aicha, aicha["summer"], register="Front")
         r = await client.post(f"/v1/business/orders/{order['id']}/status",
                               headers=_h(aicha, "STAFF", aicha["summer"]), json={"status": "IN_PROGRESS"})
         assert r.status_code == 200, r.text
@@ -304,7 +314,7 @@ class TestRegisters:
                                     "register_name": "Main"})
         assert r.status_code == 409 and r.json()["error"]["code"] == "TILL_ALREADY_OPEN"
         await _open(client, aicha, aicha["dubai"], register="Front")
-        await _open(client, aicha, aicha["summer"], register="Main")
+        await _open(client, aicha, aicha["summer"], role="MANAGER", register="Main")
         # Two open at Dubai: a sale must name its register.
         r = await client.post("/v1/business/pos/orders", headers=_h(aicha, loc=aicha["dubai"]), json=_sale(aicha))
         assert r.status_code == 409 and r.json()["error"]["code"] == "REGISTER_REQUIRED"
@@ -371,7 +381,8 @@ class TestRegisters:
         assert len(hist) == 1 and hist[0]["variance_cents"] == -500 and hist[0]["register_name"] == "Main"
 
     async def test_staff_cannot_close_another_locations_register(self, client, aicha):
-        till = await _open(client, aicha, aicha["summer"])
+        till = await _open(client, aicha, aicha["summer"], role="MANAGER")
+        await _open(client, aicha, aicha["dubai"])  # the staff user's own register
         r = await client.post(f"/v1/business/pos/till/{till['id']}/close", headers=_h(aicha, loc=aicha["dubai"]),
                               json={"counted_cash_cents": 0})
         assert r.status_code == 403
@@ -388,9 +399,9 @@ class TestConcurrencyAndDuplicates:
         assert await _on_hand(db, aicha, aicha["dubai"]) == -1000
 
     async def test_concurrent_orders_at_both_locations(self, db, client, aicha):
-        await _open(client, aicha, aicha["dubai"])
-        await _open(client, aicha, aicha["summer"])
-        calls = [client.post("/v1/business/pos/orders", headers=_h(aicha, loc=loc), json=_sale(aicha))
+        await _open(client, aicha, aicha["dubai"], role="MANAGER")
+        await _open(client, aicha, aicha["summer"], role="MANAGER")
+        calls = [client.post("/v1/business/pos/orders", headers=_h(aicha, "MANAGER", loc), json=_sale(aicha))
                  for loc in [aicha["dubai"], aicha["summer"]] * 4]
         rs = await asyncio.gather(*calls)
         assert all(r.status_code == 201 for r in rs), [r.text for r in rs]
