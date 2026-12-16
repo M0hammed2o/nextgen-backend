@@ -524,3 +524,23 @@ async def test_pilot_list_limits_live_customer_mail_but_not_founder_notices(db, 
         await db.refresh(r)
     assert [r.status for r in rows] == ["SENT", "SENT", "CANCELLED", "CANCELLED"]
     assert engine.pilot_allows(settings(MIA_PILOT_RECIPIENTS=""), "anyone@example.co.za")
+
+
+async def test_an_already_recorded_message_does_not_stall_the_send_queue(db, clean):
+    """Real-backend E2E finding 2026-12-16: a duplicate Message-ID record raised and blocked every later send."""
+    box, out, st = SimulatedMailbox(), SimulatedSender(), settings(MIA_DAILY_SUMMARY_HOUR=23)
+    box.deliver(mail("Interested in your POS"))
+    await engine.run_cycle(db, st, box, out, NOW)
+    [draft] = await outbox(db, kind="REPLY")
+    await engine.approve(db, draft, uuid.uuid4(), NOW)
+    await db.commit()
+    await engine.send_due(db, st, out, NOW)
+    await db.refresh(draft)
+    assert draft.status == "SENT"
+    draft.status, draft.next_attempt_at = "APPROVED", NOW          # the same message goes round again (e.g. re-queued)
+    other = engine.queue(db, st, kind="REPLY", to="sipho@example.co.za", subject="Re: hi", body="Hi, I'm Mia, an AI assistant.",
+                         thread=None, requires_approval=False, due=NOW, simulated=True)
+    await db.commit()
+    res = await engine.send_due(db, st, out, NOW)
+    await db.refresh(other)
+    assert res["sent"] == 2 and other.status == "SENT"

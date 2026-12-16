@@ -477,9 +477,13 @@ async def send_due(db: AsyncSession, settings, sender: Sender, now: datetime, cl
         r.status, r.sent_at, r.simulated, r.last_error = "SENT", now, bool(sender.simulated), None
         if r.thread_id and r.kind in CUSTOMER_KINDS:
             th = await db.get(MiaEmailThread, r.thread_id)
-            db.add(MiaEmailMessage(thread_id=r.thread_id, direction="OUT", message_id=r.message_id, in_reply_to=r.in_reply_to,
-                                   references=r.references, from_enc=identity.enc(settings.MIA_FROM_ADDRESS),
-                                   subject_enc=r.subject_enc, body_enc=r.body_enc, received_at=now))
+            # Already recorded (e.g. a re-queued message): the send is still SENT; a duplicate record must not raise and
+            # stall every later message in this and all following cycles.
+            recorded = (await db.execute(select(MiaEmailMessage.id).where(MiaEmailMessage.message_id == r.message_id))).first()
+            if not recorded:
+                db.add(MiaEmailMessage(thread_id=r.thread_id, direction="OUT", message_id=r.message_id, in_reply_to=r.in_reply_to,
+                                       references=r.references, from_enc=identity.enc(settings.MIA_FROM_ADDRESS),
+                                       subject_enc=r.subject_enc, body_enc=r.body_enc, received_at=now))
             th.status, th.last_outbound_at, th.last_message_at = "WAITING_CUSTOMER", now, now
             if r.kind == "REPLY" and th.category in ("SALES_ENQUIRY", "CONSULTATION_REQUEST"):
                 await _schedule_follow_up(db, settings, th, r, now)

@@ -140,7 +140,7 @@ async def requeue(outbox_id: uuid.UUID, body: RequeueBody, user: AuthUser = Depe
     o = await _outbox(db, outbox_id)
     if o.status != "FAILED":
         raise AppError("NOT_FAILED", "Only a failed message can be re-queued", 409)
-    if o.last_error == engine.UNCERTAIN and not body.checked_sent_folder:
+    if (o.last_error or "").startswith("delivery uncertain") and not body.checked_sent_folder:
         raise AppError("CHECK_SENT_FOLDER", "This e-mail may already have been delivered: check the Sent folder first", 422)
     o.status, o.last_error, o.attempts, o.next_attempt_at = "APPROVED", None, 0, utc_now()
     audit(db, user.user_id, "mail.requeued", "mia_email_outbox", o.id, {"kind": o.kind, "checked_sent_folder": body.checked_sent_folder})
