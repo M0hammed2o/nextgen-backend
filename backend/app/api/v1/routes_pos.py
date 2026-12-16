@@ -2319,8 +2319,7 @@ async def open_till(
             await db.commit()
         except IntegrityError as exc:
             await db.rollback()
-            if (_is_unique_violation(exc, "uq_till_sessions_one_open_per_business")
-                    or _is_unique_violation(exc, "uq_till_sessions_one_open_legacy")):
+            if _is_unique_violation(exc, "uq_till_sessions_one_open_per_business"):
                 raise AppError("TILL_ALREADY_OPEN", "A till is already open.", 409)
             raise
         await db.refresh(session)
@@ -2366,9 +2365,8 @@ async def open_till(
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()
-        if (_is_unique_violation(exc, "uq_till_sessions_one_open_legacy")
-                or _is_unique_violation(exc, "uq_till_sessions_one_open_per_register")
-                or _is_unique_violation(exc, "uq_till_sessions_one_open_per_business")):
+        if (_is_unique_violation(exc, "uq_till_sessions_one_open_per_business")
+                or _is_unique_violation(exc, "uq_till_sessions_one_open_per_register")):
             raise AppError("TILL_ALREADY_OPEN", "A till is already open.", 409)
         raise
     await db.refresh(session)

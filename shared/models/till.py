@@ -30,11 +30,11 @@ class TillSession(Base, UUIDPrimaryKeyMixin):
     __tablename__ = "till_sessions"
 
     __table_args__ = (
-        # Migration 0058c replaced uq_till_sessions_one_open_per_business:
+        # Migration 0058c narrowed uq_till_sessions_one_open_per_business (name kept):
         # a tenant without locations keeps exactly one OPEN session; a
         # multi-location tenant gets one OPEN session per (location, register).
         Index(
-            "uq_till_sessions_one_open_legacy",
+            "uq_till_sessions_one_open_per_business",
             "business_id",
             unique=True,
             postgresql_where=text("status = 'OPEN' AND location_id IS NULL"),

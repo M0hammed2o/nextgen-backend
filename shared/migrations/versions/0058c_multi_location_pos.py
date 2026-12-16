@@ -13,10 +13,11 @@ except one index that is REPLACED by two narrower ones:
   single-location stock maps onto locations without a data migration.
 * till_sessions.location_id (nullable FK), register_name (default 'Main'),
   notes, closing_summary (JSONB).
-  uq_till_sessions_one_open_per_business is replaced by
-    - uq_till_sessions_one_open_legacy: (business_id) WHERE OPEN AND
-      location_id IS NULL  -> the old invariant, unchanged, for every tenant
-      that has no locations (and for any old build, which never sets one);
+  uq_till_sessions_one_open_per_business is NARROWED (same name, so the
+  rollback build still maps a racing double-open to 409) to
+    - (business_id) WHERE OPEN AND location_id IS NULL -> the old invariant,
+      unchanged, for every tenant without locations and any old build;
+  and joined by
     - uq_till_sessions_one_open_per_register: (business_id, location_id,
       register_name) WHERE OPEN AND location_id IS NOT NULL.
 * till_cash_movements: cash in/out and audited manual drawer openings.
@@ -61,7 +62,7 @@ def upgrade() -> None:
         "business_locations", ["location_id"], ["id"], ondelete="SET NULL")
     op.execute("DROP INDEX IF EXISTS uq_till_sessions_one_open_per_business")
     op.execute("""
-        CREATE UNIQUE INDEX uq_till_sessions_one_open_legacy
+        CREATE UNIQUE INDEX uq_till_sessions_one_open_per_business
             ON till_sessions (business_id)
             WHERE status = 'OPEN' AND location_id IS NULL
     """)
@@ -138,7 +139,7 @@ def downgrade() -> None:
             "Cannot restore uq_till_sessions_one_open_per_business: close the extra OPEN "
             f"registers first (businesses: {[str(r[0]) for r in dup]})")
     op.execute("DROP INDEX IF EXISTS uq_till_sessions_one_open_per_register")
-    op.execute("DROP INDEX IF EXISTS uq_till_sessions_one_open_legacy")
+    op.execute("DROP INDEX IF EXISTS uq_till_sessions_one_open_per_business")
     op.execute("""
         CREATE UNIQUE INDEX uq_till_sessions_one_open_per_business
             ON till_sessions (business_id)

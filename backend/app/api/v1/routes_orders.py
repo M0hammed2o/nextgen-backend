@@ -495,7 +495,7 @@ async def list_orders(
     if source:
         # Optional channel filter, e.g. ?source=WEB for the online-orders list.
         query = query.where(Order.source == source)
-    if location_id is not None:
+    if isinstance(location_id, uuid.UUID):  # direct callers may pass the Query default
         # Filter only; tenant scope is the business_id clause above.
         query = query.where(Order.location_id == location_id)
 

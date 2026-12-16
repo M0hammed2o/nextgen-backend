@@ -420,6 +420,8 @@ async def get_live_stock(
 
     ingredient_ids = [i.id for i in ingredients]
     loc_kw: dict = {}
+    if not isinstance(location_id, uuid.UUID):  # direct callers pass the Query default
+        location_id = None
     if location_id is not None:
         from backend.app.pos.locations import default_location_id, validate_location
         await validate_location(db, user.business_id, location_id, require_active=False)
