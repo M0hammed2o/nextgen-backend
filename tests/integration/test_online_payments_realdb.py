@@ -528,6 +528,14 @@ class TestReturnUrlAndPoll:
         assert "SIMULATED" in r.text and "success" in r.text and "fail" in r.text and "cancel" in r.text
         assert r.headers.get("referrer-policy") == "no-referrer"
 
+    async def test_hosted_checkout_csp_form_action_allows_only_the_validated_return_origin(self, db, client, shop):
+        """Chrome applies form-action to the redirect after the POST, so 'self' alone blocks the 303 back."""
+        j = await _place(client, db, shop)
+        r = await client.get(f"/v1/online/simulated-checkout/{j['payment']['reference']}")
+        csp = r.headers["content-security-policy"]
+        assert f"form-action 'self' {GOOD_ORIGIN}" in csp
+        assert "*" not in csp.split("form-action", 1)[1]
+
     async def test_hosted_checkout_success_settles_through_signed_webhook_and_redirects_to_origin(self, db, client, shop):
         j = await _place(client, db, shop)
         ref = j["payment"]["reference"]
