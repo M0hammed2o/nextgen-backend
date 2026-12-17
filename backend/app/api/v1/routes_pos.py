@@ -44,11 +44,13 @@ from backend.app.pos.locations import (
     MAX_CUSTOM_QUANTITY,
     MAX_POS_ORDER_SUBTOTAL_CENTS,
     MAX_CUSTOM_UNIT_PRICE_CENTS,
+    CROSS_LOCATION_ROLES,
     PosLocationContext,
     assert_can_mutate_order_location,
     business_has_locations,
     pos_location_context,
     resolve_sale_location,
+    staff_bound_location_ids,
     validate_location,
 )
 from backend.app.receipts.whatsapp_receipt import (
@@ -2928,6 +2930,16 @@ async def join_till(
     existing = await _active_operator(db, user.business_id, session.id, user.user_id)
     if existing is not None:
         return TillOperatorResponse.model_validate(existing)
+    # An inactive location cannot be joined (404, same as every other claim).
+    await validate_location(db, user.business_id, session.location_id)
+    # STAFF operate only at their own location (owner rule, M1): joining is
+    # allowed when their server-side binding is empty or already this location.
+    if user.role not in CROSS_LOCATION_ROLES:
+        bound = await staff_bound_location_ids(db, user)
+        if bound and bound != {session.location_id}:
+            raise AppError(
+                "LOCATION_MISMATCH",
+                "You are already working at another location - leave or close your current register first", 403)
     op = TillSessionOperator(
         business_id=user.business_id, till_session_id=session.id, location_id=session.location_id,
         user_id=user.user_id, joined_at=datetime.now(timezone.utc),
