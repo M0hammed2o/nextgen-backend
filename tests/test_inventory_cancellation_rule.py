@@ -18,6 +18,7 @@ class TestPrePreparationStatusSet:
         silently under- or over-reversing stock on cancel.
         """
         assert PRE_PREPARATION_STATUSES == {
+            OrderStatus.PENDING_PAYMENT.value,  # 0058g: online-paid order awaiting verified payment
             OrderStatus.PENDING_DELIVERY_FEE.value,
             OrderStatus.FEE_SENT.value,
             OrderStatus.NEW.value,

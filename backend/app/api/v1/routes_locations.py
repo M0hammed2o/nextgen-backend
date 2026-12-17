@@ -71,6 +71,12 @@ class LocationOut(BaseModel):
     sort_order: int
     printer_profile: dict | None
     qr_asset_url: str | None
+    # 0058g: NULL online_payment_* = follow the business; support_* shown on the public storefront.
+    online_payment_enabled: bool | None = None
+    online_payment_provider: str | None = None
+    support_phone: str | None = None
+    support_whatsapp: str | None = None
+    support_email: str | None = None
     public_url: str | None = None
     # open | paused | closed (online ordering only; hours apply on top of 'open')
     online_mode: Literal["open", "paused", "closed"] = "open"
@@ -89,6 +95,24 @@ class LocationPatch(BaseModel):
     clear_prep_minutes: bool | None = None
     printer_profile: PrinterProfileIn | None = None
     qr_asset_url: str | None = Field(default=None, max_length=500, pattern=r"^(https://|/).*")
+    # 0058g. An explicit null clears the override / the contact.
+    online_payment_enabled: bool | None = None
+    online_payment_provider: Literal["SIMULATED", "YOCO", "PAYFAST", "IKHOKA", "STITCH", "CAPITEC"] | None = None
+    support_phone: str | None = Field(default=None, max_length=32)
+    support_whatsapp: str | None = Field(default=None, max_length=32)
+    support_email: str | None = Field(default=None, max_length=255)
+
+    @field_validator("support_phone", "support_whatsapp")
+    @classmethod
+    def _phones(cls, v):
+        from backend.app.api.v1.routes_online_ordering import _clean_phone
+        return _clean_phone(v)
+
+    @field_validator("support_email")
+    @classmethod
+    def _email(cls, v):
+        from backend.app.api.v1.routes_online_ordering import _clean_email
+        return _clean_email(v)
 
     @field_validator("hours")
     @classmethod
@@ -107,6 +131,8 @@ def _out(loc: BusinessLocation, business: Business | None) -> LocationOut:
         is_active=loc.is_active, online_enabled=loc.online_enabled, online_paused=loc.online_paused,
         hours=loc.hours, prep_minutes=loc.prep_minutes, sort_order=loc.sort_order,
         printer_profile=loc.printer_profile, qr_asset_url=loc.qr_asset_url, public_url=public,
+        online_payment_enabled=loc.online_payment_enabled, online_payment_provider=loc.online_payment_provider,
+        support_phone=loc.support_phone, support_whatsapp=loc.support_whatsapp, support_email=loc.support_email,
         online_mode="closed" if not loc.online_enabled else ("paused" if loc.online_paused else "open"),
     )
 
@@ -158,6 +184,22 @@ async def update_location(
     elif body.hours is not None:
         loc.hours = {k: (v.model_dump() if v else None) for k, v in body.hours.items()}
         changed["hours"] = loc.hours
+    fields = body.model_fields_set
+    if "online_payment_enabled" in fields or "online_payment_provider" in fields:
+        business = await db.get(Business, user.business_id)
+        from backend.app.payments.online import validate_enable
+        new_enabled = body.online_payment_enabled if "online_payment_enabled" in fields else loc.online_payment_enabled
+        new_provider = body.online_payment_provider if "online_payment_provider" in fields else loc.online_payment_provider
+        validate_enable(new_provider or business.online_payment_provider, bool(new_enabled),
+                        verified=business.online_payment_credentials_verified)
+        loc.online_payment_enabled = new_enabled
+        loc.online_payment_provider = new_provider
+        changed["online_payment_enabled"] = new_enabled
+        changed["online_payment_provider"] = new_provider
+    for fld in ("support_phone", "support_whatsapp", "support_email"):
+        if fld in fields:
+            setattr(loc, fld, getattr(body, fld))
+            changed[fld] = getattr(body, fld)
     if body.printer_profile is not None:
         loc.printer_profile = body.printer_profile.model_dump(exclude_none=True)
         changed["printer_profile"] = loc.printer_profile

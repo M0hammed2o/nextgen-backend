@@ -85,3 +85,90 @@ OWNER/MANAGER are unrestricted inside the business. Audit actions: `pos.till.ope
 
 Per IP: menu/resolve 1200/min, order create 120/min, tracking 1200/min. Strict keys: order create 6/min per (IP, idempotency key);
 tracking 12/min per token; unknown/malformed tracking tokens 60/min per IP. Over a limit: `429`.
+
+## 6. Online payment configuration (owner/manager; migration 0058g; default OFF)
+
+`GET/PATCH /v1/business/online-ordering/settings` gained (PATCH has `extra=forbid`):
+
+| Field | Writable | Notes |
+|---|---|---|
+| `online_payment_enabled` | yes | default `false`. In production: 422 `PAYMENT_CREDENTIALS_NOT_VERIFIED` unless the flag below is true. |
+| `online_payment_provider` | yes | `SIMULATED` (non-production only, else 422 `PAYMENT_PROVIDER_NOT_ALLOWED`) \| `YOCO` \| `PAYFAST` \| `IKHOKA` \| `STITCH` \| `CAPITEC` (stub: orders fail closed with 503). Enabling without one: 422 `PAYMENT_PROVIDER_REQUIRED`. |
+| `online_payment_expiry_minutes` | yes | 5..120, default 15 |
+| `online_payment_credentials_verified` | **read-only** | set by a platform admin / release SQL only |
+| `online_payment_available` | read-only | what the storefront will actually offer right now |
+| `provider_refunds_enabled` | **read-only** | release SQL / admin only (see section 8) |
+| `support_phone`, `support_whatsapp`, `support_email` | yes | explicit `null` clears; phone `^\+?[0-9 ()-]{7,20}$`, email validated |
+
+Per location: `PATCH /v1/business/locations/{id}` accepts `online_payment_enabled` (`null` = follow the business), `online_payment_provider`
+(`null` = follow), `support_phone`, `support_whatsapp`, `support_email` (location value overrides the business value, field by field);
+`LocationOut` returns them. A location can switch online payment off for itself; it can only switch it on if the business-level rules pass.
+
+`GET /v1/business/online-ordering/payments/reconciliation` (owner/manager; query `date_from`, `date_to` inclusive UTC dates, `location_id`,
+`provider`; business from the JWT only):
+
+```json
+{"payments": [{"id":"uuid","order_id":"uuid","order_number":"BO-000012","reference":"NG-BO-000012-9F3A...","provider":"SIMULATED",
+  "provider_reference":"SIM-...","status":"PAID","amount_cents":4100,"currency":"ZAR","order_status":"NEW","order_payment_status":"PAID",
+  "matches_order_total":true,"flag_reason":null,"location_id":"uuid|null","created_at":"..","paid_at":"..","expires_at":".."}],
+ "totals": {"paid_count":1,"paid_cents":4100,"pending_count":0,"pending_cents":0,"failed_count":0,"cancelled_count":0,"expired_count":0,"flagged_count":0},
+ "flagged": [{"payment_id":"uuid","order_number":"BO-000012","reference":"NG-...","reason":"DUPLICATE_PAYMENT|AMOUNT_MISMATCH|CURRENCY_MISMATCH|PAID_AFTER_CLOSE",
+   "outcome":"FLAGGED_DUPLICATE_PAYMENT","amount_cents":4100,"created_at":".."}],
+ "external_refunds": {"count":1,"total_cents":700,"by_method":{"EFT":700},"items":[{"id":"uuid","order_id":"uuid","order_number":"BO-000012",
+   "amount_cents":700,"method":"EFT","external_reference":"...","reason":"...","location_id":null,"created_at":".."}]}}
+```
+Each `flagged` row is money that arrived and must be refunded by hand in the provider's dashboard, then recorded as an external refund.
+
+## 7. Public storefront contract (no auth) and staff payment fields
+
+`GET /v1/online/{slug}/menu[?location=]` adds:
+* `checkout_options`: subset of `["pay_online","pay_at_collection_cash","pay_at_collection_card"]` (`pay_online` only when enabled and usable for that
+  business/location; the cash/card entries follow `online_ordering_payment_methods`). `payment_methods` (CASH/CARD) is unchanged for old clients.
+* `support`: `{"phone":null|str,"whatsapp":null|str,"email":null|str}` (only what is set; location overrides business).
+* `refund_notice`: `"For assistance with refunds, cancellations or payment-related enquiries, please contact <business name> directly."`
+
+`POST /v1/online/{slug}/orders`: `payment_method` is now `CASH | CARD | ONLINE`. For `ONLINE` send `return_origin` (e.g. `https://aicha.africa`; exact
+origin, validated, else 422 `INVALID_RETURN_ORIGIN`; `PAYMENT_METHOD_NOT_AVAILABLE` if online payment is off for that location). Response adds
+`payment: {"provider","status":"PENDING","reference","redirect_url","expires_at"}` (null for CASH/CARD) and `status:"PENDING_PAYMENT"`,
+`payment_status:"PENDING"`. Redirect the browser to `redirect_url`. After the provider, the browser lands on
+`{return_origin}/payment/return?ref=<reference>&result=success|fail|cancel`; that is **display only**: poll `GET /v1/online/track/{token}`
+(or `POST /v1/online/track/{token}/payment/refresh`, which asks the provider server-side) until `payment.status` is `PAID`, `FAILED`,
+`CANCELLED` or `EXPIRED`. 503 `PAYMENT_PROVIDER_UNAVAILABLE` if the provider session could not be created (the order is cancelled).
+
+`GET /v1/online/track/{token}` adds `payment: {"provider","status","expires_at","redirect_url"(only while PENDING)}` (no reference, no provider
+internals), `status` may be `PENDING_PAYMENT` (label "Awaiting payment"), and `payment_label` is "Awaiting payment" / "Payment failed" /
+"Payment expired" / "Payment cancelled" / "Paid".
+
+Staff: `GET /v1/business/orders` and `GET /v1/business/orders/{id}` add `online_payment: {"provider","status","reference","provider_reference",
+"amount_cents","flag_reason","expires_at","paid_at"}` for online-paid orders (null otherwise). `?status=PENDING_PAYMENT` lists unpaid online orders;
+they are never in `?live=true` and cannot be advanced (only cancelled). Order `payment_status` values for these: `PENDING`, `PAID`, `FAILED`,
+`CANCELLED`, `EXPIRED`.
+
+## 8. Refunds (owner/manager)
+
+`POST /v1/business/orders/{id}/refund` (provider refund) body: `amount_cents?` (default = what remains), `reason` (**required**, 3..255),
+`idempotency_key` (**required**, 8..128 of `[A-Za-z0-9_.:-]`), or the existing `confirm_manual` + `reference` form (never calls a provider).
+Errors: `403 PROVIDER_REFUNDS_DISABLED` (business flag false; provider never called; checked before reason/key), `422 REFUND_REASON_REQUIRED`,
+`422 IDEMPOTENCY_KEY_REQUIRED`, `422 REFUND_EXCEEDS_REMAINING` (`details.remaining_cents`), `409 IDEMPOTENCY_KEY_REUSED`, `409 REFUND_IN_FLIGHT`,
+`422 NO_PAYMENT_PROVIDER`, `422 PAYMENT_PROVIDER_NOT_CONFIGURED`, `502 REFUND_OUTCOME_UNKNOWN` (check the provider dashboard; do not retry blindly).
+Same key + same amount replays the recorded result without contacting the provider. A completed partial refund now sets `PARTIALLY_REFUNDED`
+(previously `REFUNDED`).
+
+`POST /v1/business/orders/{id}/external-refund` (record a refund made outside NextGen; **never calls a provider**; works when provider refunds are disabled):
+```json
+{"amount_cents": 1500, "reason": "item unavailable", "external_reference": "YOCO-DASH-8841", "method": "CASH|CARD|EFT|OTHER",
+ "idempotency_key": "client-generated-unique", "till_session_id": "uuid (required only for CASH)"}
+```
+`201` -> `{"id","order_id","kind":"EXTERNAL","status":"COMPLETED","amount_cents","method","external_reference","reason","location_id",
+"till_session_id","order_payment_status":"REFUNDED|PARTIALLY_REFUNDED","remaining_cents","created_at"}`. Order must be `PAID`/`PARTIALLY_REFUNDED`;
+amount <= remaining (422 `REFUND_EXCEEDS_REMAINING`); same key + same body replays (201, same id), different body 409. `CASH` requires an
+`OPEN` register of this business (404 unknown, 409 `TILL_NOT_OPEN`, 422 `REGISTER_REQUIRED_FOR_CASH_REFUND`, 422 `REGISTER_LOCATION_MISMATCH` when
+the order's location differs from the register's); only CASH rows reduce that register's expected cash at close (`cash_refunds_cents` in the closing
+summary). Card/EFT/other never touch a drawer. Audited as `order.payment.external_refund_recorded` (who, when, where, why, reference).
+Totals by method are in the reconciliation endpoint (`external_refunds`).
+
+## 9. Client IP for rate limiting
+
+`start.sh` no longer runs uvicorn with `--forwarded-allow-ips "*"` (which made the LEFTMOST, client-forgeable `X-Forwarded-For` entry the IP).
+`TRUSTED_PROXY_HOPS` (default 1) names how many trusted proxies sit in front of the app; the client IP is that many entries from the RIGHT.
+Malformed values or a shorter chain fall back to the socket peer. `TRUSTED_PROXY_HOPS=0` ignores the header.

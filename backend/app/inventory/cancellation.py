@@ -30,6 +30,7 @@ from shared.models.audit import AuditEvent
 # are deliberately excluded — the food was already made.
 PRE_PREPARATION_STATUSES = frozenset(
     {
+        OrderStatus.PENDING_PAYMENT.value,
         OrderStatus.PENDING_DELIVERY_FEE.value,
         OrderStatus.FEE_SENT.value,
         OrderStatus.NEW.value,

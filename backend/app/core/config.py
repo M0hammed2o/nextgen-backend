@@ -280,6 +280,14 @@ class Settings(BaseSettings):
     # resolves (`curl <value>/health` should return 200) if it's ever
     # overridden via env var.
     BACKEND_PUBLIC_URL: str = "https://api.nextgenintelligence.co.za"
+    # Number of trusted reverse proxies in front of the app (Render's edge = 1). The client IP used
+    # for rate limiting is the Nth X-Forwarded-For entry from the RIGHT (backend/app/core/proxy.py);
+    # leading entries are client-controlled and never trusted. 0 = ignore X-Forwarded-For.
+    TRUSTED_PROXY_HOPS: int = 1
+    # Extra browser origins (comma separated, exact scheme+host[:port]) a public online-payment
+    # redirect may return to, in addition to ONLINE_ORDERING_PUBLIC_BASE_URL, ALLOWED_ORIGINS and
+    # the business's own verified custom domains.
+    ONLINE_PAYMENT_RETURN_ORIGINS: str = ""
     # Where to redirect customers after a successful or cancelled payment.
     PAYMENT_RETURN_URL: str = "https://nextgenintelligence.co.za/payment/success"
     PAYMENT_CANCEL_URL: str = "https://nextgenintelligence.co.za/payment/cancelled"

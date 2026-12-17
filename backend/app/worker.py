@@ -411,6 +411,21 @@ async def cancel_unpaid_orders(ctx: dict) -> None:
             )
 
 
+async def expire_online_payments(ctx: dict) -> None:
+    """Expire PENDING online-payment sessions past their deadline (public storefront, 0058g):
+    payment -> EXPIRED, order PENDING_PAYMENT -> CANCELLED, stock restored. Idempotent; a late
+    provider success after this is flagged for manual refund by the payment state machine."""
+    from backend.app.payments.online import expire_overdue
+    async with ctx["session_factory"]() as db:
+        try:
+            n = await expire_overdue(db)
+            if n:
+                logger.warning("Online payment expiry: %d order(s) expired", n)
+        except Exception:
+            await db.rollback()
+            logger.exception("Online payment expiry job failed - rolled back.")
+
+
 # ── Cron: Worker heartbeat ────────────────────────────────────────────────────
 
 async def write_worker_heartbeat(ctx: dict) -> None:
@@ -738,6 +753,12 @@ class WorkerSettings:
             cancel_unpaid_orders,
             minute={0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55},
             second=30,
+            run_at_startup=True,
+        ),
+        # Expire unpaid online-payment orders (public storefront) — every minute.
+        cron(
+            expire_online_payments,
+            second=15,
             run_at_startup=True,
         ),
         # Suspend businesses whose billing grace period has elapsed — hourly.

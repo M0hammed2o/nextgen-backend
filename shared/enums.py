@@ -39,6 +39,10 @@ class PlanTier(str, enum.Enum):
 class OrderStatus(str, enum.Enum):
     PENDING_DELIVERY_FEE = "PENDING_DELIVERY_FEE"  # delivery order waiting for staff to set fee
     FEE_SENT = "FEE_SENT"                          # staff set fee, waiting for customer approval
+    # Online-paid storefront order waiting for a VERIFIED payment (migration 0058g). Never
+    # visible to the kitchen; only the payment state machine (backend/app/payments/online.py)
+    # moves it to NEW. Staff can only cancel it.
+    PENDING_PAYMENT = "PENDING_PAYMENT"
     NEW = "NEW"
     ACCEPTED = "ACCEPTED"
     IN_PROGRESS = "IN_PROGRESS"                    # "Preparing" in the UI
@@ -53,6 +57,7 @@ class OrderStatus(str, enum.Enum):
 ORDER_STATUS_TRANSITIONS: dict[OrderStatus, list[OrderStatus]] = {
     OrderStatus.PENDING_DELIVERY_FEE: [OrderStatus.FEE_SENT, OrderStatus.CANCELLED],
     OrderStatus.FEE_SENT: [OrderStatus.NEW, OrderStatus.CANCELLED],
+    OrderStatus.PENDING_PAYMENT: [OrderStatus.CANCELLED],
     OrderStatus.NEW: [OrderStatus.ACCEPTED, OrderStatus.CANCELLED],
     OrderStatus.ACCEPTED: [OrderStatus.IN_PROGRESS, OrderStatus.CANCELLED],
     OrderStatus.IN_PROGRESS: [OrderStatus.READY, OrderStatus.CANCELLED],

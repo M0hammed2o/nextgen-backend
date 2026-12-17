@@ -29,8 +29,9 @@ from shared.models.online_payment import OnlinePayment, OnlinePaymentEvent
 from shared.models.order import Order
 from tests.integration._db import get_session_factory
 from tests.integration.test_online_ordering_realdb import (  # noqa: F401
-    _drop, _make_tenant, _mgr, _order_body, client, other, shop,
+    _drop, _make_tenant, _mgr, _order_body, other, shop,
 )
+from tests.integration.test_multilocation_pos_realdb import client  # noqa: F401  (also overrides get_current_user)
 
 pytestmark = pytest.mark.asyncio
 
@@ -594,9 +595,12 @@ class TestReconciliation:
         assert rec["totals"]["pending_count"] == 1
 
     async def test_requires_owner_or_manager(self, db, client, shop):
-        r = await client.get("/v1/business/online-ordering/payments/reconciliation",
-                             headers={"x-test-business": str(shop["biz"].id), "x-test-role": "STAFF"})
-        assert r.status_code in (401, 403)
+        # The fixture overrides the role dependency; drop the override to exercise the REAL guard.
+        from backend.app.core import rbac
+        from backend.app.main import app
+        app.dependency_overrides.pop(rbac.require_owner_or_manager, None)
+        r = await client.get("/v1/business/online-ordering/payments/reconciliation")
+        assert r.status_code == 401
 
     async def test_location_and_date_filters(self, db, client, shop):
         await _place(client, db, shop)
@@ -621,3 +625,57 @@ class TestUnchangedPaths:
     async def test_old_clients_without_return_origin_can_still_place_card_orders(self, db, client, shop):
         r = await client.post(f"/v1/online/{shop['biz'].slug}/orders", json=_order_body(shop, payment_method="CARD"))
         assert r.status_code == 201 and r.json()["status"] == "NEW"
+
+
+class TestProviderRoutingAndBenignDuplicates:
+    async def test_same_provider_charge_notified_twice_is_benign_not_flagged(self, db, client, shop):
+        j = await _place(client, db, shop)
+        ref = j["payment"]["reference"]
+        a = _event(ref, total=j["total_cents"])
+        b = _event(ref, total=j["total_cents"])
+        a["provider_reference"] = b["provider_reference"] = "chr_same_charge"
+        assert (await _send(client, a)).json()["result"] == "PAID"
+        assert (await _send(client, b)).json()["result"] == "DUPLICATE_NOTIFICATION"
+        assert (await _payment(db, shop, j["order_number"])).flag_reason is None
+
+    async def test_real_provider_webhook_may_only_settle_its_own_business(self, db, client, shop, other):
+        """routes_payments._mark_online_paid: the webhook URL's business (whose secret verified the call)
+        scopes the settlement, so business B's secret cannot settle business A's payment."""
+        from backend.app.api.v1.routes_payments import _mark_online_paid
+        j = await _place(client, db, shop)
+        result = {"reference": "chr_abc", "amount_cents": j["total_cents"], "currency": "ZAR"}
+        ref = "online_pay:" + j["payment"]["reference"]
+        await db.execute(update(OnlinePayment).where(OnlinePayment.reference == j["payment"]["reference"])
+                         .values(provider="YOCO"))
+        await db.commit()
+        async with get_session_factory()() as s:
+            await _mark_online_paid(s, ref, other["biz"].id, "Yoco", result)  # wrong tenant
+        assert (await _order(db, shop, j["order_number"])).payment_status == "PENDING"
+        async with get_session_factory()() as s:
+            await _mark_online_paid(s, ref, shop["biz"].id, "Yoco", result)   # right tenant
+        o = await _order(db, shop, j["order_number"])
+        assert o.status == "NEW" and o.payment_status == "PAID" and o.payment_reference == "chr_abc"
+        async with get_session_factory()() as s:
+            await _mark_online_paid(s, ref, shop["biz"].id, "Yoco", result)   # provider retries: idempotent
+        n = (await db.execute(select(func.count(OnlinePaymentEvent.id)).where(
+            OnlinePaymentEvent.provider == "YOCO", OnlinePaymentEvent.event_id == "chr_abc:PAID"))).scalar_one()
+        assert n == 1
+
+    async def test_capitec_configured_business_fails_closed_and_cancels_the_order(self, db, client, shop):
+        await _enable(db, shop, provider="CAPITEC")
+        r = await client.post(f"/v1/online/{shop['biz'].slug}/orders", json=_online_body(shop))
+        assert r.status_code == 503 and r.json()["error"]["code"] == "PAYMENT_PROVIDER_UNAVAILABLE"
+        o = (await db.execute(select(Order).where(Order.business_id == shop["biz"].id)
+                              .execution_options(populate_existing=True))).scalar_one()
+        assert o.status == "CANCELLED" and o.payment_status == "FAILED"
+
+    async def test_staff_cancel_of_pending_payment_order_flags_a_late_payment(self, db, client, shop):
+        j = await _place(client, db, shop)
+        o = await _order(db, shop, j["order_number"])
+        r = await client.post(f"/v1/business/orders/{o.id}/status", headers=_mgr(shop["biz"]),
+                              json={"status": "CANCELLED", "reason": "customer asked"})
+        assert r.status_code == 200, r.text
+        assert (await _payment(db, shop, j["order_number"])).status == "CANCELLED"
+        late = await _send(client, _event(j["payment"]["reference"], total=j["total_cents"]))
+        assert late.json()["result"] == "FLAGGED_AFTER_CLOSE"
+        assert (await _order(db, shop, j["order_number"])).status == "CANCELLED"

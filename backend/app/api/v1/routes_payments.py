@@ -187,6 +187,24 @@ async def _mark_order_paid(
 
 
 _POS_INTENT_PREFIX = "pos_intent:"
+_ONLINE_PREFIX = "online_pay:"
+
+
+async def _mark_online_paid(db: AsyncSession, order_ref: str, business_id: uuid.UUID, provider_name: str,
+                            result: dict) -> None:
+    """A signature-verified provider event for a PUBLIC STOREFRONT payment (reference `online_pay:<ref>`).
+    Settlement, flagging and idempotency are the online-payment state machine's job
+    (backend/app/payments/online.py); this only routes to it, scoped to the business the webhook URL
+    (and so the verifying secret) belongs to."""
+    from backend.app.payments.online import apply_event
+    reference = order_ref[len(_ONLINE_PREFIX):]
+    provider_reference = result.get("reference")
+    outcome = await apply_event(
+        db, provider=provider_name.upper(), event_id=f"{provider_reference or reference}:PAID",
+        reference=reference, outcome="PAID", amount_cents=result.get("amount_cents"),
+        currency=result.get("currency"), provider_reference=provider_reference, source="WEBHOOK",
+        business_id=business_id)
+    logger.info("%s webhook: online payment %s -> %s", provider_name, reference, outcome)
 
 
 async def _mark_intent_paid(
@@ -345,7 +363,9 @@ async def yoco_webhook(
 
     if result.get("paid") and result.get("order_id"):
         order_ref = str(result["order_id"])
-        if order_ref.startswith(_POS_INTENT_PREFIX):
+        if order_ref.startswith(_ONLINE_PREFIX):
+            await _mark_online_paid(db, order_ref, business_id, "Yoco", result)
+        elif order_ref.startswith(_POS_INTENT_PREFIX):
             await _mark_intent_paid(
                 db, order_ref[len(_POS_INTENT_PREFIX):], business_id, "Yoco",
                 provider_reference=result.get("reference"),
@@ -400,7 +420,9 @@ async def payfast_webhook(
 
     if result.get("paid") and result.get("order_id"):
         order_ref = str(result["order_id"])
-        if order_ref.startswith(_POS_INTENT_PREFIX):
+        if order_ref.startswith(_ONLINE_PREFIX):
+            await _mark_online_paid(db, order_ref, business_id, "PayFast", result)
+        elif order_ref.startswith(_POS_INTENT_PREFIX):
             await _mark_intent_paid(
                 db, order_ref[len(_POS_INTENT_PREFIX):], business_id, "PayFast",
                 provider_reference=result.get("reference"),
@@ -459,7 +481,9 @@ async def ikhoka_webhook(
 
     if result.get("paid") and result.get("order_id"):
         order_ref = str(result["order_id"])
-        if order_ref.startswith(_POS_INTENT_PREFIX):
+        if order_ref.startswith(_ONLINE_PREFIX):
+            await _mark_online_paid(db, order_ref, business_id, "iKhoka", result)
+        elif order_ref.startswith(_POS_INTENT_PREFIX):
             # iKhoka is excluded from POS Pay-by-Link (see module docstring
             # KNOWN GAP below) so this branch should be unreachable in
             # practice — kept for structural consistency with the other
@@ -522,7 +546,9 @@ async def stitch_webhook(
 
     if result.get("paid") and result.get("order_id"):
         order_ref = str(result["order_id"])
-        if order_ref.startswith(_POS_INTENT_PREFIX):
+        if order_ref.startswith(_ONLINE_PREFIX):
+            await _mark_online_paid(db, order_ref, business_id, "Stitch", result)
+        elif order_ref.startswith(_POS_INTENT_PREFIX):
             # Stitch is excluded from POS Pay-by-Link (see module docstring
             # KNOWN GAP below) so this branch should be unreachable in
             # practice — kept for structural consistency with the other

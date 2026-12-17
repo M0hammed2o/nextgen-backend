@@ -38,6 +38,7 @@ from backend.app.core.rbac import (
 from backend.app.db.session import get_db
 from backend.app.inventory.ledger import post_sale_consumption, reverse_sale_consumption
 from backend.app.pos.pricing import POSAddOnSelection, POSItemInput, resolve_pos_items
+from backend.app.payments.refunds import external_cash_refunds_cents
 from backend.app.pos.till import compute_expected_cash_cents, compute_variance_cents
 from backend.app.pos.locations import (
     MAX_CUSTOM_LINE_TOTAL_CENTS,
@@ -2538,6 +2539,8 @@ async def _compute_session_totals(db: AsyncSession, session: TillSession) -> dic
         )
     )).scalar_one()
     cash_refunds = int(stamped or 0)
+    # Cash refunds recorded as EXTERNAL against this register (0058g). Only CASH ones; never card/EFT.
+    cash_refunds += await external_cash_refunds_cents(db, session.business_id, session.id)
     if session.location_id is None:
         # Legacy (pre-0058c, unstamped) refunds: the old rule, valid because
         # a tenant without locations has only one drawer.
@@ -2735,6 +2738,7 @@ async def _close_legacy_till(db: AsyncSession, user: AuthUser, session: TillSess
         )
     )
     cash_refunds_cents = sum(cash_refund_result.scalars().all())
+    cash_refunds_cents += await external_cash_refunds_cents(db, user.business_id, session.id)
 
     expected = compute_expected_cash_cents(
         session.opening_float_cents, cash_sales_cents, cash_refunds_cents,

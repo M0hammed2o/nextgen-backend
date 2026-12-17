@@ -322,6 +322,14 @@ if settings.MARKETING_SITE_ENABLED:
         rate_limit=settings.MARKETING_SITE_RATE_LIMIT_PER_MINUTE,
     )
 
+# Client IP behind the platform proxy: rightmost-hop of X-Forwarded-For (TRUSTED_PROXY_HOPS), never a
+# client-forgeable leading entry. Added last so it is outermost: every other middleware, the rate
+# limiter and the audit log see request.client.host already resolved. (start.sh runs uvicorn with
+# --no-proxy-headers so uvicorn does not also rewrite it.)
+from backend.app.core.proxy import TrustedProxyMiddleware
+
+app.add_middleware(TrustedProxyMiddleware, hops=settings.TRUSTED_PROXY_HOPS)
+
 # ── Rate Limiting (slowapi — decorators live on the auth routes) ─────────────
 
 from slowapi import _rate_limit_exceeded_handler
@@ -355,6 +363,10 @@ from backend.app.api.v1.routes_inventory import router as inventory_router
 from backend.app.api.v1.routes_recipes import router as recipes_router
 from backend.app.api.v1.routes_receipts import digital_receipts_usage_router, router as receipts_router
 from backend.app.api.v1.routes_receipt_public import router as receipt_public_router
+from backend.app.api.v1.routes_online_payments import (
+    manager_router as online_payments_manager_router,
+    public_router as online_payments_public_router,
+)
 from backend.app.api.v1.routes_online_ordering import (
     manager_router as online_ordering_manager_router,
     public_router as online_ordering_public_router,
@@ -414,6 +426,8 @@ app.include_router(receipt_public_router, prefix=PREFIX)
 # no auth; tenant resolved from the slug only) + its owner/manager settings.
 app.include_router(online_ordering_public_router, prefix=PREFIX)
 app.include_router(online_ordering_manager_router, prefix=PREFIX)
+app.include_router(online_payments_public_router, prefix=PREFIX)
+app.include_router(online_payments_manager_router, prefix=PREFIX)
 app.include_router(locations_router, prefix=PREFIX)
 app.include_router(billing_settings_router, prefix=PREFIX)
 app.include_router(loyalty_router, prefix=PREFIX)

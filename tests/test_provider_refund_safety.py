@@ -83,7 +83,7 @@ BODY = dict(reason="customer paid twice", idempotency_key="refund-key-0001")
 async def test_disabled_flag_refuses_before_any_provider_call():
     u = user()
     o = order(u.business_id)
-    db = FakeDB([R(None), R(o), R(biz(u.business_id, provider_refunds_enabled=False))])
+    db = FakeDB([R(o), R(None), R(biz(u.business_id, provider_refunds_enabled=False))])
     with patch("backend.app.payments.mock_provider.MockPaymentProvider.refund_payment", new=AsyncMock()) as spy:
         with pytest.raises(AppError) as e:
             await refund_order_payment(order_id=o.id, body=RefundRequest(**BODY), user=u, db=db)
@@ -94,7 +94,7 @@ async def test_disabled_flag_refuses_before_any_provider_call():
 async def test_reason_is_required_for_provider_refund():
     u = user()
     o = order(u.business_id)
-    db = FakeDB([R(None), R(o), R(biz(u.business_id))])
+    db = FakeDB([R(o), R(None), R(biz(u.business_id))])
     with pytest.raises(AppError) as e:
         await refund_order_payment(order_id=o.id, body=RefundRequest(idempotency_key="refund-key-0001"), user=u, db=db)
     assert e.value.code == "REFUND_REASON_REQUIRED"
@@ -112,8 +112,8 @@ async def test_idempotency_key_is_required_for_provider_refund():
 async def test_amount_over_remaining_is_refused():
     u = user()
     o = order(u.business_id, total_cents=9000)
-    # results: order, business, idempotency lookup (none), already-reserved sum
-    db = FakeDB([R(None), R(o), R(biz(u.business_id)), R(6000)])
+    # results: order (locked), idempotency lookup (none), business, already-reserved sum
+    db = FakeDB([R(o), R(None), R(biz(u.business_id)), R(6000)])
     with pytest.raises(AppError) as e:
         await refund_order_payment(order_id=o.id, body=RefundRequest(amount_cents=4000, **BODY), user=u, db=db)
     assert e.value.code == "REFUND_EXCEEDS_REMAINING"
@@ -122,7 +122,7 @@ async def test_amount_over_remaining_is_refused():
 async def test_success_commits_in_flight_record_before_calling_provider():
     u = user()
     o = order(u.business_id)
-    db = FakeDB([R(None), R(o), R(biz(u.business_id)), R(0)])
+    db = FakeDB([R(o), R(None), R(biz(u.business_id)), R(0)])
     commits_at_call = {}
 
     async def fake_refund(self, order, business, amount_cents):
@@ -140,7 +140,7 @@ async def test_success_commits_in_flight_record_before_calling_provider():
 async def test_provider_exception_leaves_in_flight_record_and_does_not_mark_refunded():
     u = user()
     o = order(u.business_id)
-    db = FakeDB([R(None), R(o), R(biz(u.business_id)), R(0)])
+    db = FakeDB([R(o), R(None), R(biz(u.business_id)), R(0)])
 
     async def boom(self, order, business, amount_cents):
         raise RuntimeError("timeout")

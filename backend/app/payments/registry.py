@@ -7,6 +7,7 @@ Usage:
 """
 
 from backend.app.payments.base import PaymentProvider
+from backend.app.payments.capitec import CapitecProvider
 from backend.app.payments.direct_eft import DirectEFTProvider
 from backend.app.payments.mock_provider import MockPaymentProvider
 from backend.app.payments.yoco import YocoProvider
@@ -21,6 +22,7 @@ _PROVIDERS: dict[str, PaymentProvider] = {
     "PAYFAST": PayFastProvider(),
     "STITCH": StitchProvider(),
     "IKHOKA": IKhokaProvider(),
+    "CAPITEC": CapitecProvider(),  # stub: every operation raises NotConfigured
 }
 
 
@@ -31,7 +33,17 @@ def get_provider(provider_name: str | None, business=None) -> PaymentProvider | 
     Args:
         provider_name: e.g. "YOCO", "DIRECT_EFT", "MOCK"
         business: unused today, reserved for per-business credential lookup
+
+    "SIMULATED" is local/test only: built lazily so it can refuse to load in
+    production (the registry then returns None, exactly like an unknown name).
     """
     if not provider_name:
         return None
-    return _PROVIDERS.get(provider_name.upper())
+    name = provider_name.upper()
+    if name == "SIMULATED":
+        from backend.app.payments import simulated
+        try:
+            return simulated.SimulatedPaymentProvider()
+        except simulated.SimulatedProviderForbidden:
+            return None
+    return _PROVIDERS.get(name)

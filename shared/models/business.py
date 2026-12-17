@@ -502,6 +502,24 @@ class Business(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         Integer, nullable=True,
         comment="NULL = no limit. Max single CASH_OUT a STAFF user may record on a register; owner/manager unlimited",
     )
+    # -- Online payments + refunds + public support contact (migration 0058g) --
+    online_payment_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False, server_default="false",
+        comment="Offer 'pay online' on the public storefront. Default OFF. A location may override.")
+    online_payment_provider: Mapped[str | None] = mapped_column(
+        String(32), nullable=True, comment="SIMULATED (non-production only) | YOCO | PAYFAST | IKHOKA | STITCH | CAPITEC")
+    online_payment_credentials_verified: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False, server_default="false",
+        comment="Set by a platform admin / release SQL only. Production refuses enabling a provider unless true.")
+    online_payment_expiry_minutes: Mapped[int] = mapped_column(
+        Integer, default=15, nullable=False, server_default="15",
+        comment="Minutes a PENDING_PAYMENT order waits for payment before it expires (5..120)")
+    provider_refunds_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=True, nullable=False, server_default="true",
+        comment="false = NextGen never asks a payment provider to refund (403 PROVIDER_REFUNDS_DISABLED)")
+    support_phone: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    support_whatsapp: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    support_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
     pos_enabled: Mapped[bool] = mapped_column(
         Boolean, default=True, nullable=False, server_default="true",
         comment="Master switch for the POS/till module. When false, every "

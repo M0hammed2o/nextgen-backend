@@ -6,9 +6,12 @@ Staff, Manager, and Owner can access. Status transitions are validated.
 import uuid
 from datetime import datetime, timezone
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, Query
 from pydantic import AliasChoices, BaseModel, Field, model_validator
 from sqlalchemy import select, func, and_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.core.config import get_settings
@@ -30,10 +33,15 @@ from backend.app.receipts.whatsapp_receipt import (
 )
 from backend.app.utils.phone import normalize_sa_mobile
 from shared.enums import ORDER_STATUS_TRANSITIONS, AuditScope, OrderSource, OrderStatus
+from backend.app.payments.base import NotConfigured
+from backend.app.payments.refunds import active_refunded_cents, refund_by_key
 from backend.app.payments.registry import get_provider
 from shared.models.audit import AuditEvent
 from shared.models.business import Business
 from shared.models.order import Order, OrderEvent, OrderItem
+from shared.models.online_payment import OnlinePayment
+from shared.models.order_refund import OrderRefund
+from shared.models.till import TillSession
 from shared.pricing.engine import apply_vat_to_total
 from shared.utils import format_order_number
 
@@ -87,6 +95,19 @@ class PaymentAllocationResponse(BaseModel):
     # automatically — only by a manager's explicit confirmation.
     provider_refund_status: str | None = None
     provider_refund_confirmed_at: datetime | None = None
+    model_config = {"from_attributes": True}
+
+
+class OnlinePaymentStaffView(BaseModel):
+    """Online-payment state of a public-storefront order for staff. No card data, no secrets."""
+    provider: str
+    status: str
+    reference: str
+    provider_reference: str | None = None
+    amount_cents: int
+    flag_reason: str | None = None
+    expires_at: datetime
+    paid_at: datetime | None = None
     model_config = {"from_attributes": True}
 
 
@@ -147,9 +168,27 @@ class OrderResponse(BaseModel):
     cancelled_reason: str | None
     items: list[OrderItemResponse] = []
     payment_allocations: list[PaymentAllocationResponse] = []
+    # Only for orders paid online through the public storefront (migration 0058g).
+    online_payment: OnlinePaymentStaffView | None = None
     created_at: datetime
     updated_at: datetime
     model_config = {"from_attributes": True}
+
+
+async def _with_online_payments(db: AsyncSession, business_id: uuid.UUID, orders: list[Order]) -> list[OrderResponse]:
+    """OrderResponse for each order; online-paid ones carry their payment state (one batched query, and
+    none at all when the page has no online-paid order)."""
+    responses = [OrderResponse.model_validate(o) for o in orders]
+    ids = [o.id for o in orders if o.payment_method == "ONLINE"]
+    if ids:
+        rows = (await db.execute(select(OnlinePayment).where(
+            OnlinePayment.business_id == business_id, OnlinePayment.order_id.in_(ids)))).scalars().all()
+        by_order = {p.order_id: p for p in rows}
+        for r in responses:
+            p = by_order.get(r.id)
+            if p is not None:
+                r.online_payment = OnlinePaymentStaffView.model_validate(p)
+    return responses
 
 
 class StatusUpdateRequest(BaseModel):
@@ -531,7 +570,7 @@ async def list_orders(
         next_cursor = encode_cursor(last.created_at, last.id)
 
     return PaginatedResponse(
-        data=[OrderResponse.model_validate(o) for o in orders],
+        data=await _with_online_payments(db, user.business_id, orders),
         pagination=PaginationMeta(
             per_page=limit,
             next_cursor=next_cursor,
@@ -556,7 +595,7 @@ async def get_order(
     order = result.scalar_one_or_none()
     if not order:
         raise NotFoundError("Order", str(order_id))
-    return OrderResponse.model_validate(order)
+    return (await _with_online_payments(db, user.business_id, [order]))[0]
 
 
 @router.post("/{order_id}/status", response_model=OrderResponse)
@@ -636,6 +675,11 @@ async def update_order_status(
             previous_status=old_status,
             created_by_user_id=user.user_id,
         )
+
+    if requested == OrderStatus.CANCELLED and old_status == OrderStatus.PENDING_PAYMENT.value:
+        # Staff cancelled an unpaid online order: close its payment session so a late payment is flagged.
+        from backend.app.payments.online import close_for_staff_cancel
+        await close_for_staff_cancel(db, order, actor=user.user_id)
 
     # ── When accepted with online payment required → set PENDING ────────
     if requested == OrderStatus.ACCEPTED and order.payment_required:
@@ -1158,8 +1202,12 @@ async def update_payment_status(
 # ── Refund (Payment Provider Framework) ──────────────────────────────────────
 
 class RefundRequest(BaseModel):
-    amount_cents: int | None = Field(default=None, ge=1, description="Defaults to a full refund of total_cents")
-    reason: str | None = Field(default=None, max_length=255)
+    amount_cents: int | None = Field(default=None, ge=1, description="Defaults to a full refund of what remains")
+    reason: str | None = Field(
+        default=None, max_length=255,
+        description="REQUIRED for a provider refund (it is money movement): why the customer is refunded.")
+    # Required for a provider refund: a retry or double-click with the same key never refunds twice.
+    idempotency_key: str | None = Field(default=None, min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
 
     # ── Manual refund confirmation (F3 fix, Wave 0A verifier) ─────────────
     # For providers whose refund is MANUAL_REQUIRED (Direct EFT, Stitch),
@@ -1199,6 +1247,15 @@ class RefundResponse(BaseModel):
     order: OrderResponse
 
 
+def _apply_refund_to_order(order: Order, amount_cents: int, already_cents: int, reference: str | None) -> None:
+    """Cumulative refund bookkeeping on the order row. REFUNDED only when the whole total is back."""
+    total_refunded = max(int(order.refund_amount_cents or 0), already_cents) + amount_cents
+    order.payment_status = "REFUNDED" if total_refunded >= order.total_cents else "PARTIALLY_REFUNDED"
+    order.refund_amount_cents = total_refunded
+    order.refund_reference = reference
+    order.refunded_at = datetime.now(timezone.utc)
+
+
 @router.post("/{order_id}/refund", response_model=RefundResponse)
 async def refund_order_payment(
     order_id: uuid.UUID,
@@ -1212,8 +1269,17 @@ async def refund_order_payment(
     route never contains provider-specific logic, it only asks the provider
     to "process this refund."
 
-    OWNER/MANAGER only, same as the discount-limit gate on POS orders —
-    refunds are a financial action a cashier shouldn't authorize solo.
+    OWNER/MANAGER only. A provider refund is money movement, so it is gated:
+
+    * `businesses.provider_refunds_enabled = false` -> 403 PROVIDER_REFUNDS_DISABLED and the
+      provider is never contacted (Ai-CHA: refunds are made in the provider's own dashboard and
+      recorded with POST /{id}/external-refund);
+    * `reason` and `idempotency_key` are mandatory; the same key replays the original result;
+    * amount <= what remains refundable (the `order_refunds` ledger, which also counts refunds
+      that are IN_FLIGHT or whose outcome is unknown);
+    * the IN_FLIGHT ledger row is committed BEFORE the provider is called, so a concurrent request,
+      a double click or a crash cannot cause a second refund of the same money;
+    * every attempt is audited.
 
     A MANUAL_REQUIRED or FAILED result does NOT change payment_status —
     only a provider-confirmed COMPLETED refund does. For MANUAL_REQUIRED
@@ -1225,10 +1291,9 @@ async def refund_order_payment(
     payment was taken, not a refund.)
     """
     # Locked FOR UPDATE before any provider call — two concurrent refund
-    # requests on the same order must not both read payment_status=PAID and
-    # both ask the provider to refund it (which would send money back
-    # twice). The second call blocks until the first commits, then sees the
-    # already-REFUNDED status and is correctly rejected below.
+    # requests on the same order must not both read the same refundable balance
+    # and both ask the provider to refund it. The second call blocks until the
+    # first has committed its IN_FLIGHT row, then sees it counted below.
     result = await db.execute(
         select(Order)
         .where(Order.id == order_id, Order.business_id == user.business_id)
@@ -1262,6 +1327,14 @@ async def refund_order_payment(
         order.refund_reference = body.reference
         order.refunded_at = datetime.now(timezone.utc)
 
+        # Ledger row so later refund-balance checks see this refund (accounting only: no provider call).
+        db.add(OrderRefund(
+            business_id=user.business_id, order_id=order.id, location_id=getattr(order, "location_id", None),
+            kind="EXTERNAL", status="COMPLETED", amount_cents=amount_cents, method="OTHER",
+            reason=(body.note or body.reason or "Manual refund confirmed")[:255],
+            idempotency_key=f"manual:{order.id}:{uuid.uuid4().hex}", external_reference=body.reference,
+            created_by_user_id=user.user_id,
+        ))
         db.add(OrderEvent(
             order_id=order.id,
             business_id=user.business_id,
@@ -1300,7 +1373,21 @@ async def refund_order_payment(
             order=OrderResponse.model_validate(order),
         )
 
-    if order.payment_status != "PAID":
+    # ── Provider refund ──────────────────────────────────────────────────
+    if body.idempotency_key:
+        prior = await refund_by_key(db, user.business_id, body.idempotency_key)
+        if prior is not None:
+            if (prior.order_id != order.id or prior.kind != "PROVIDER"
+                    or (body.amount_cents is not None and body.amount_cents != prior.amount_cents)):
+                raise AppError("IDEMPOTENCY_KEY_REUSED", "This key was already used for a different refund", 409)
+            if prior.status == "IN_FLIGHT":
+                raise AppError("REFUND_IN_FLIGHT", "This refund is still being processed", 409)
+            return RefundResponse(
+                success=prior.status == "COMPLETED", status=prior.status,
+                provider_reference=prior.provider_reference, error=None,
+                order=OrderResponse.model_validate(order))
+
+    if order.payment_status not in ("PAID", "PARTIALLY_REFUNDED"):
         raise AppError(
             "ORDER_NOT_PAID",
             f"Cannot refund an order with payment_status={order.payment_status!r} — only PAID orders can be refunded",
@@ -1316,6 +1403,14 @@ async def refund_order_payment(
     if not business:
         raise NotFoundError("Business")
 
+    if getattr(business, "provider_refunds_enabled", True) is False:
+        raise AppError(
+            "PROVIDER_REFUNDS_DISABLED",
+            "Refunds through the payment provider are switched off for this business. Refund in the "
+            "provider's own dashboard and record it with 'record external refund'.",
+            403,
+        )
+
     provider = get_provider(business.payment_provider)
     if not provider:
         raise AppError(
@@ -1324,13 +1419,73 @@ async def refund_order_payment(
             422,
         )
 
-    refund_result = await provider.refund_payment(order, business, amount_cents)
+    reason = (body.reason or "").strip()
+    if len(reason) < 3:
+        raise AppError("REFUND_REASON_REQUIRED", "A reason is required for a provider refund", 422)
+    if not body.idempotency_key:
+        raise AppError("IDEMPOTENCY_KEY_REQUIRED", "An idempotency_key is required for a provider refund", 422)
 
+    already = max(await active_refunded_cents(db, user.business_id, order.id), int(order.refund_amount_cents or 0))
+    remaining = order.total_cents - already
+    if body.amount_cents is None:
+        amount_cents = remaining
+    if remaining <= 0 or amount_cents > remaining or amount_cents <= 0:
+        raise AppError(
+            "REFUND_EXCEEDS_REMAINING",
+            f"Only {max(remaining, 0)} cents remain refundable on this order (refunds recorded or in progress "
+            "are counted)",
+            422, details={"remaining_cents": max(remaining, 0)},
+        )
+
+    record = OrderRefund(
+        business_id=user.business_id, order_id=order.id, location_id=getattr(order, "location_id", None),
+        kind="PROVIDER", status="IN_FLIGHT", amount_cents=amount_cents, reason=reason[:255],
+        idempotency_key=body.idempotency_key, provider=business.payment_provider,
+        created_by_user_id=user.user_id,
+    )
+    db.add(record)
+    try:
+        # Durable BEFORE the provider is contacted: this row is the in-flight guard and idempotency record.
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise AppError("IDEMPOTENCY_KEY_REUSED", "This refund key is already in use", 409)
+
+    audit = {"amount_cents": amount_cents, "reason": reason, "idempotency_key": body.idempotency_key,
+             "provider": business.payment_provider}
+    try:
+        refund_result = await provider.refund_payment(order, business, amount_cents)
+    except NotConfigured:
+        record.status = "FAILED"
+        db.add(AuditEvent(
+            scope=AuditScope.BUSINESS.value, business_id=user.business_id, actor_user_id=user.user_id,
+            action="order.payment.refund_attempted", target_type="order", target_id=order.id,
+            diff_json={**audit, "result_status": "NOT_CONFIGURED", "success": False}))
+        await db.commit()
+        raise AppError("PAYMENT_PROVIDER_NOT_CONFIGURED", "This payment provider cannot process refunds yet", 422)
+    except Exception:
+        # Outcome unknown (timeout, network): the IN_FLIGHT row stays and keeps counting against the
+        # refundable balance until a human resolves it, so a blind retry cannot refund twice.
+        db.add(AuditEvent(
+            scope=AuditScope.BUSINESS.value, business_id=user.business_id, actor_user_id=user.user_id,
+            action="order.payment.refund_attempted", target_type="order", target_id=order.id,
+            diff_json={**audit, "result_status": "UNKNOWN", "success": False}))
+        await db.commit()
+        raise AppError(
+            "REFUND_OUTCOME_UNKNOWN",
+            "The payment provider did not confirm this refund. Check the provider dashboard before trying again.",
+            502)
+
+    record.provider_reference = refund_result.provider_reference
     if refund_result.success and refund_result.status == "COMPLETED":
-        order.payment_status = "REFUNDED"
-        order.refund_reference = refund_result.provider_reference
-        order.refund_amount_cents = amount_cents
-        order.refunded_at = datetime.now(timezone.utc)
+        record.status = "COMPLETED"
+        _apply_refund_to_order(order, amount_cents, already, refund_result.provider_reference)
+    elif refund_result.success and refund_result.status == "PENDING":
+        record.status = "PENDING"
+    elif refund_result.status == "MANUAL_REQUIRED":
+        record.status = "MANUAL_REQUIRED"
+    else:
+        record.status = "FAILED"
 
     db.add(AuditEvent(
         scope=AuditScope.BUSINESS.value,
@@ -1339,13 +1494,7 @@ async def refund_order_payment(
         action="order.payment.refund_attempted",
         target_type="order",
         target_id=order.id,
-        diff_json={
-            "amount_cents": amount_cents,
-            "reason": body.reason,
-            "provider": business.payment_provider,
-            "result_status": refund_result.status,
-            "success": refund_result.success,
-        },
+        diff_json={**audit, "result_status": refund_result.status, "success": refund_result.success},
     ))
 
     await db.commit()
@@ -1358,6 +1507,139 @@ async def refund_order_payment(
         error=refund_result.error,
         order=OrderResponse.model_validate(order),
     )
+
+
+# ── Record an external refund (accounting only, never calls a provider) ─────────
+
+class ExternalRefundRequest(BaseModel):
+    amount_cents: int = Field(ge=1, le=2_147_483_647)
+    reason: str = Field(min_length=3, max_length=255)
+    external_reference: str = Field(min_length=1, max_length=255,
+                                    description="The provider dashboard / bank reference of the refund made outside NextGen")
+    method: Literal["CASH", "CARD", "EFT", "OTHER"]
+    idempotency_key: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+    till_session_id: uuid.UUID | None = Field(
+        default=None, description="REQUIRED for CASH: the open register the cash was paid out of")
+
+
+class ExternalRefundResponse(BaseModel):
+    id: uuid.UUID
+    order_id: uuid.UUID
+    kind: str
+    status: str
+    amount_cents: int
+    method: str | None
+    external_reference: str | None
+    reason: str
+    location_id: uuid.UUID | None
+    till_session_id: uuid.UUID | None
+    order_payment_status: str
+    remaining_cents: int
+    created_at: datetime
+
+
+def _external_out(r: OrderRefund, order: Order, remaining: int) -> ExternalRefundResponse:
+    return ExternalRefundResponse(
+        id=r.id, order_id=r.order_id, kind=r.kind, status=r.status, amount_cents=r.amount_cents, method=r.method,
+        external_reference=r.external_reference, reason=r.reason, location_id=r.location_id,
+        till_session_id=r.till_session_id, order_payment_status=order.payment_status, remaining_cents=remaining,
+        created_at=r.created_at)
+
+
+@router.post("/{order_id}/external-refund", response_model=ExternalRefundResponse, status_code=201)
+async def record_external_refund(
+    order_id: uuid.UUID,
+    body: ExternalRefundRequest,
+    user: AuthUser = Depends(require_owner_or_manager),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Record a refund that was made OUTSIDE NextGen (the payment provider's own dashboard, an EFT, cash
+    from a drawer). Accounting only: it NEVER calls a payment provider, so it works when
+    `provider_refunds_enabled` is false. Idempotent per `idempotency_key`; the amount cannot exceed
+    what remains refundable; every record is audited with who, when, where and why.
+
+    Only a CASH refund touches a register: it must name an OPEN register at the order's location
+    (`till_session_id`) and is subtracted from that register's expected cash at close. Card, EFT and
+    other refunds never move a drawer figure.
+    """
+    order = (await db.execute(
+        select(Order).where(Order.id == order_id, Order.business_id == user.business_id).with_for_update()
+    )).scalar_one_or_none()
+    if not order:
+        raise NotFoundError("Order", str(order_id))
+
+    prior = await refund_by_key(db, user.business_id, body.idempotency_key)
+    if prior is not None:
+        if (prior.order_id != order.id or prior.kind != "EXTERNAL" or prior.amount_cents != body.amount_cents
+                or prior.method != body.method or (prior.external_reference or "") != body.external_reference):
+            raise AppError("IDEMPOTENCY_KEY_REUSED", "This key was already used for a different refund", 409)
+        remaining = order.total_cents - max(
+            await active_refunded_cents(db, user.business_id, order.id), int(order.refund_amount_cents or 0))
+        return _external_out(prior, order, max(remaining, 0))
+
+    if order.payment_status not in ("PAID", "PARTIALLY_REFUNDED"):
+        raise AppError(
+            "ORDER_NOT_PAID",
+            f"Cannot refund an order with payment_status={order.payment_status!r} — only PAID orders can be refunded",
+            422)
+
+    till_id = None
+    if body.method == "CASH":
+        if body.till_session_id is None:
+            raise AppError("REGISTER_REQUIRED_FOR_CASH_REFUND",
+                           "A cash refund must name the open register the cash was paid out of", 422)
+        till = (await db.execute(select(TillSession).where(
+            TillSession.id == body.till_session_id, TillSession.business_id == user.business_id
+        ))).scalar_one_or_none()
+        if till is None:
+            raise NotFoundError("Register", str(body.till_session_id))
+        if till.status != "OPEN":
+            raise AppError("TILL_NOT_OPEN", "This register is closed", 409)
+        if order.location_id is not None and till.location_id is not None and till.location_id != order.location_id:
+            raise AppError("REGISTER_LOCATION_MISMATCH",
+                           "That register belongs to a different location than the order", 422)
+        till_id = till.id
+
+    already = max(await active_refunded_cents(db, user.business_id, order.id), int(order.refund_amount_cents or 0))
+    remaining = order.total_cents - already
+    if body.amount_cents > remaining:
+        raise AppError("REFUND_EXCEEDS_REMAINING",
+                       f"Only {max(remaining, 0)} cents remain refundable on this order", 422,
+                       details={"remaining_cents": max(remaining, 0)})
+
+    record = OrderRefund(
+        business_id=user.business_id, order_id=order.id, location_id=order.location_id, kind="EXTERNAL",
+        status="COMPLETED", amount_cents=body.amount_cents, reason=body.reason.strip(),
+        idempotency_key=body.idempotency_key, method=body.method, external_reference=body.external_reference,
+        till_session_id=till_id, created_by_user_id=user.user_id)
+    db.add(record)
+    # Deliberately NOT order.refund_cash_cents: that column is the POS till-native cash figure; external cash
+    # refunds reach the register through the ledger row's till_session_id instead (no double counting).
+    _apply_refund_to_order(order, body.amount_cents, already, body.external_reference)
+    db.add(OrderEvent(
+        order_id=order.id, business_id=user.business_id, old_status=order.status, new_status=order.status,
+        changed_by_user_id=user.user_id,
+        reason=f"External refund recorded - R{body.amount_cents / 100:.2f} via {body.method} "
+               f"(ref {body.external_reference})"))
+    db.add(AuditEvent(
+        scope=AuditScope.BUSINESS.value, business_id=user.business_id, actor_user_id=user.user_id,
+        action="order.payment.external_refund_recorded", target_type="order", target_id=order.id,
+        diff_json={"amount_cents": body.amount_cents, "method": body.method, "reason": body.reason.strip(),
+                   "external_reference": body.external_reference, "idempotency_key": body.idempotency_key,
+                   "till_session_id": str(till_id) if till_id else None,
+                   "location_id": str(order.location_id) if order.location_id else None,
+                   "resulting_status": order.payment_status}))
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        prior = await refund_by_key(db, user.business_id, body.idempotency_key)
+        if prior is None:
+            raise
+        return _external_out(prior, order, 0)
+    await db.refresh(record)
+    return _external_out(record, order, max(remaining - body.amount_cents, 0))
 
 
 # ── Digital receipt resend (manager dashboard) ──────────────────────────────

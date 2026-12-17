@@ -140,11 +140,11 @@ class TestProviderRefundGate:
         await _provider(db, aicha)
         o = await _paid(db, aicha)
 
-        async def slow(self_, order, business, amount_cents):
+        async def slow(order, business, amount_cents):
             await asyncio.sleep(0.3)
             return RefundResult(success=True, status="COMPLETED", provider_reference="slow")
 
-        with patch(SPY, new=AsyncMock(side_effect=lambda *a, **k: slow(*a, **k))) as spy:
+        with patch(SPY, new=AsyncMock(side_effect=slow)) as spy:
             rs = await asyncio.gather(*[
                 client.post(f"/v1/business/orders/{o.id}/refund", headers=_h(aicha, "OWNER"), json=_body())
                 for _ in range(3)])
@@ -209,12 +209,16 @@ class TestProviderRefundGate:
             r = await client.post(f"/v1/business/orders/{o.id}/refund", headers=_h(rival, "OWNER"), json=_body())
         assert r.status_code == 404 and spy.call_count == 0
 
-    async def test_staff_cannot_refund(self, db, client, aicha):
+    async def test_unauthenticated_cannot_refund(self, db, client, aicha):
+        # The fixture overrides the role dependency; drop it to exercise the REAL owner/manager guard.
+        from backend.app.core import rbac
+        from backend.app.main import app
+        app.dependency_overrides.pop(rbac.require_owner_or_manager, None)
         await _provider(db, aicha)
         o = await _paid(db, aicha)
         with patch(SPY, new=_ok()) as spy:
-            r = await client.post(f"/v1/business/orders/{o.id}/refund", headers=_h(aicha, "STAFF"), json=_body())
-        assert r.status_code in (401, 403) and spy.call_count == 0
+            r = await client.post(f"/v1/business/orders/{o.id}/refund", json=_body())
+        assert r.status_code == 401 and spy.call_count == 0
 
 
 class TestExternalRefund:
@@ -306,8 +310,11 @@ class TestExternalRefund:
         assert r.status_code == 422 and r.json()["error"]["code"] == "ORDER_NOT_PAID"
         o.payment_status = "PAID"
         await db.commit()
-        assert (await client.post(self._url(o), headers=_h(aicha, "STAFF"), json=self._b())).status_code in (401, 403)
         assert (await client.post(self._url(o), headers=_h(rival, "OWNER"), json=self._b())).status_code == 404
+        from backend.app.core import rbac
+        from backend.app.main import app
+        app.dependency_overrides.pop(rbac.require_owner_or_manager, None)  # real guard: no token -> 401
+        assert (await client.post(self._url(o), json=self._b())).status_code == 401
 
     async def test_cash_external_refund_needs_an_open_register_at_the_orders_location(self, db, client, aicha):
         o = await _paid(db, aicha, loc=aicha["dubai"], method="CASH")

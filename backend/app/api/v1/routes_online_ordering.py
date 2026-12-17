@@ -51,6 +51,7 @@ from backend.app.core.ratelimit import limiter
 from backend.app.core.rbac import AuthUser, require_owner_or_manager
 from backend.app.db.session import get_db
 from backend.app.inventory.ledger import post_sale_consumption
+from backend.app.payments import online as online_pay
 from backend.app.pos.pricing import POSAddOnSelection, POSItemInput, resolve_pos_items
 from shared.enums import AuditScope, OrderSource, OrderStatus
 from shared.models.audit import AuditEvent
@@ -58,6 +59,7 @@ from shared.models.business import Business
 from shared.models.location import BusinessDomain, BusinessLocation
 from shared.models.menu import MenuAddOn, MenuCategory, MenuItem
 from shared.models.online_ordering import OnlineOrder
+from shared.models.online_payment import OnlinePayment
 from shared.models.order import Order, OrderEvent, OrderItem
 from shared.pricing.engine import apply_vat_to_total
 from shared.utils import format_order_number
@@ -94,6 +96,7 @@ ORDER_TENANT_LIMIT = "600/minute"
 TRACK_IP_LIMIT = "1200/minute"
 
 PAYMENT_METHODS = ("CASH", "CARD")
+ONLINE_PAYMENT_LABELS = {"PENDING": "Awaiting payment"}
 DAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$")
 HOST_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
@@ -110,10 +113,14 @@ STATUS_LABELS = {
     "COMPLETED": "Completed",
     "DELIVERED": "Completed",
     "CANCELLED": "Cancelled",
+    "PENDING_PAYMENT": "Awaiting payment",
 }
 PAYMENT_LABELS = {
     "UNPAID": "Pay at collection",
     "PENDING": "Pay at collection",
+    "FAILED": "Payment failed",
+    "EXPIRED": "Payment expired",
+    "CANCELLED": "Payment cancelled",
     "PAID": "Paid",
     "REFUNDED": "Refunded",
     "PARTIALLY_REFUNDED": "Partially refunded",
@@ -148,6 +155,14 @@ def _hit(limit: str, scope: str, *identity: str, code: str, message: str) -> Non
     from limits import parse
     if not limiter.limiter.hit(parse(limit), scope, *identity):
         raise AppError(code, message, 429)
+
+
+def _public_base(request: Request) -> str:
+    """Base URL the provider/customer can reach this API on: the configured public URL in
+    production/staging, the request's own base URL for local development and tests."""
+    if settings.ENVIRONMENT in ("production", "staging"):
+        return settings.BACKEND_PUBLIC_URL
+    return str(request.base_url).rstrip("/")
 
 
 def _client_ip(request: Request) -> str:
@@ -208,6 +223,28 @@ class ResolveOut(BaseModel):
     locations: list[LocationOut]
 
 
+class SupportOut(BaseModel):
+    phone: str | None = None
+    whatsapp: str | None = None
+    email: str | None = None
+
+
+class OnlinePaymentOut(BaseModel):
+    """Checkout response: where to send the customer. No provider internals."""
+    provider: str
+    status: str
+    reference: str
+    redirect_url: str | None
+    expires_at: datetime
+
+
+class TrackingPayment(BaseModel):
+    provider: str
+    status: str
+    expires_at: datetime
+    redirect_url: str | None = None
+
+
 class StorefrontOut(BaseModel):
     slug: str
     name: str
@@ -217,6 +254,12 @@ class StorefrontOut(BaseModel):
     currency: str
     prep_minutes: int
     payment_methods: list[str]
+    # What the checkout may offer: pay_online (only when online payment is enabled and
+    # usable for this business/location), pay_at_collection_cash, pay_at_collection_card.
+    checkout_options: list[str] = []
+    # Public support contact (only the fields that are set) and the refund notice.
+    support: SupportOut = SupportOut()
+    refund_notice: str = ""
     # Non-zero only for a VAT-registered tenant with VAT-exclusive prices:
     # the rate (basis points) added on top of the subtotal at checkout, so
     # the storefront can show the same total the server will charge.
@@ -259,7 +302,10 @@ class OrderIn(BaseModel):
     idempotency_key: str = Field(min_length=16, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     customer_name: str = Field(min_length=1, max_length=60)
     customer_phone: str | None = Field(default=None, max_length=20)
-    payment_method: Literal["CASH", "CARD"]
+    payment_method: Literal["CASH", "CARD", "ONLINE"]
+    # Required for ONLINE: the site origin the customer is sent back to after paying
+    # (validated against the allowed origins; never an arbitrary URL).
+    return_origin: str | None = Field(default=None, max_length=255)
     # Required when the business has locations; must belong to this business.
     location_slug: str | None = Field(default=None, max_length=48, pattern=r"^[a-z0-9-]+$")
     items: list[LineIn] = Field(min_length=1, max_length=30)
@@ -306,6 +352,7 @@ class OrderOut(BaseModel):
     currency: str
     location: LocationBrief | None = None
     replayed: bool = False
+    payment: OnlinePaymentOut | None = None
 
 
 class TrackingItem(BaseModel):
@@ -334,6 +381,7 @@ class TrackingOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     location: LocationBrief | None = None
+    payment: TrackingPayment | None = None
     items: list[TrackingItem]
 
 
@@ -353,6 +401,38 @@ class SettingsOut(BaseModel):
     payment_methods: list[str]
     prep_minutes: int
     status: StorefrontStatus
+    # Online payment (0058g). credentials_verified and provider_refunds_enabled are read-only here.
+    online_payment_enabled: bool = False
+    online_payment_provider: str | None = None
+    online_payment_credentials_verified: bool = False
+    online_payment_expiry_minutes: int = 15
+    online_payment_available: bool = False
+    provider_refunds_enabled: bool = True
+    support_phone: str | None = None
+    support_whatsapp: str | None = None
+    support_email: str | None = None
+
+
+_PHONE_RE = re.compile(r"^\+?[0-9 ()-]{7,20}$")
+_EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,}$")
+
+
+def _clean_phone(v: str | None) -> str | None:
+    if v is None or not v.strip():
+        return None
+    v = v.strip()
+    if not _PHONE_RE.fullmatch(v):
+        raise ValueError("Phone number looks invalid")
+    return v
+
+
+def _clean_email(v: str | None) -> str | None:
+    if v is None or not v.strip():
+        return None
+    v = v.strip()
+    if not _EMAIL_RE.fullmatch(v):
+        raise ValueError("Email address looks invalid")
+    return v
 
 
 class SettingsUpdate(BaseModel):
@@ -367,6 +447,22 @@ class SettingsUpdate(BaseModel):
     use_business_hours: bool | None = None
     payment_methods: list[Literal["CASH", "CARD"]] | None = Field(default=None, min_length=1, max_length=2)
     prep_minutes: int | None = Field(default=None, ge=1, le=240)
+    online_payment_enabled: bool | None = None
+    online_payment_provider: Literal["SIMULATED", "YOCO", "PAYFAST", "IKHOKA", "STITCH", "CAPITEC"] | None = None
+    online_payment_expiry_minutes: int | None = Field(default=None, ge=5, le=120)
+    support_phone: str | None = Field(default=None, max_length=32)
+    support_whatsapp: str | None = Field(default=None, max_length=32)
+    support_email: str | None = Field(default=None, max_length=255)
+
+    @field_validator("support_phone", "support_whatsapp")
+    @classmethod
+    def _phones(cls, v):
+        return _clean_phone(v)
+
+    @field_validator("support_email")
+    @classmethod
+    def _email(cls, v):
+        return _clean_email(v)
 
     @field_validator("hours")
     @classmethod
@@ -522,8 +618,23 @@ async def _order_location(db: AsyncSession, order: Order) -> BusinessLocation | 
     ))).scalar_one_or_none()
 
 
+def _payment_out(p: OnlinePayment | None) -> OnlinePaymentOut | None:
+    if p is None:
+        return None
+    return OnlinePaymentOut(provider=p.provider, status=p.status, reference=p.reference,
+                            redirect_url=p.redirect_url if p.status == "PENDING" else None, expires_at=p.expires_at)
+
+
+async def _payment_for(db: AsyncSession, order: Order) -> OnlinePayment | None:
+    if order.payment_method != "ONLINE":
+        return None
+    return (await db.execute(select(OnlinePayment).where(
+        OnlinePayment.order_id == order.id, OnlinePayment.business_id == order.business_id
+    ))).scalar_one_or_none()
+
+
 def _order_out(order: Order, online: OnlineOrder, *, replayed: bool = False,
-               location: LocationBrief | None = None) -> OrderOut:
+               location: LocationBrief | None = None, payment: OnlinePayment | None = None) -> OrderOut:
     return OrderOut(
         order_number=order.order_number,
         tracking_token=online.tracking_token,
@@ -535,6 +646,7 @@ def _order_out(order: Order, online: OnlineOrder, *, replayed: bool = False,
         currency=order.currency,
         location=location,
         replayed=replayed,
+        payment=_payment_out(payment),
     )
 
 
@@ -549,7 +661,8 @@ async def _replay(db: AsyncSession, business_id: uuid.UUID, key: str, request_ha
     order = (await db.execute(select(Order).where(
         Order.id == online.order_id, Order.business_id == business_id,
     ))).scalar_one()
-    return _order_out(order, online, replayed=True, location=_brief(await _order_location(db, order)))
+    return _order_out(order, online, replayed=True, location=_brief(await _order_location(db, order)),
+                      payment=await _payment_for(db, order))
 
 
 async def _price(db: AsyncSession, business: Business, lines: list[LineIn]):
@@ -655,6 +768,10 @@ async def storefront_menu(
         prep_minutes=(selected.prep_minutes or business.online_ordering_prep_minutes)
         if selected else business.online_ordering_prep_minutes,
         payment_methods=[m for m in (business.online_ordering_payment_methods or []) if m in PAYMENT_METHODS],
+        checkout_options=online_pay.checkout_options(
+            business, selected, [m for m in (business.online_ordering_payment_methods or []) if m in PAYMENT_METHODS]),
+        support=SupportOut(**online_pay.support_contact(business, selected)),
+        refund_notice=online_pay.refund_notice(business),
         vat_added_rate_bps=(business.vat_rate_basis_points or 0)
         if business.vat_registered and not business.vat_inclusive_pricing else 0,
         status=_location_status(business, selected) if selected else (
@@ -695,7 +812,14 @@ async def submit_order(slug: str, request: Request, body: OrderIn, db: AsyncSess
     if not status.accepting_orders:
         raise AppError("STORE_NOT_ACCEPTING_ORDERS", "This store is not taking online orders right now", 409,
                        {"reason": status.reason})
-    if body.payment_method not in (business.online_ordering_payment_methods or []):
+    pay_online = body.payment_method == "ONLINE"
+    return_origin = None
+    if pay_online:
+        if not online_pay.online_payment_available(business, location):
+            raise AppError("PAYMENT_METHOD_NOT_AVAILABLE", "That payment method is not available", 422)
+        # No open redirect: the customer is only ever sent back to an allowed site origin.
+        return_origin = await online_pay.validate_return_origin(db, business, body.return_origin)
+    elif body.payment_method not in (business.online_ordering_payment_methods or []):
         raise AppError("PAYMENT_METHOD_NOT_AVAILABLE", "That payment method is not available", 422)
 
     await _check_lines_public(db, business.id, body.items)
@@ -720,10 +844,12 @@ async def submit_order(slug: str, request: Request, body: OrderIn, db: AsyncSess
         id=order_id,
         business_id=business.id,
         order_number=format_order_number(seq),
-        status=OrderStatus.NEW.value,
+        # Online-paid orders wait, invisible to the kitchen, for a VERIFIED payment
+        # (backend/app/payments/online.py); every other order is NEW at once.
+        status=OrderStatus.PENDING_PAYMENT.value if pay_online else OrderStatus.NEW.value,
         # Never paid on submit: the customer pays at collection and staff
         # record it through the ordinary PATCH /orders/{id}/payment.
-        payment_status="UNPAID",
+        payment_status="PENDING" if pay_online else "UNPAID",
         payment_method=body.payment_method,
         payment_required=False,
         order_mode="PICKUP",
@@ -738,8 +864,8 @@ async def submit_order(slug: str, request: Request, body: OrderIn, db: AsyncSess
         customer_name=body.customer_name,
         phone_number=body.customer_phone,
         special_instructions=body.special_instructions,
-        confirmed_at=now,
-        estimated_ready_at=now + timedelta(
+        confirmed_at=None if pay_online else now,
+        estimated_ready_at=None if pay_online else now + timedelta(
             minutes=(location.prep_minutes if location and location.prep_minutes else
                      business.online_ordering_prep_minutes)),
         idempotency_key=f"web:{body.idempotency_key}",
@@ -780,10 +906,14 @@ async def submit_order(slug: str, request: Request, body: OrderIn, db: AsyncSess
                 ))
         db.add(OrderEvent(
             order_id=order_id, business_id=business.id, old_status=None,
-            new_status=OrderStatus.NEW.value, changed_by_user_id=None,
-            reason="Order placed online",
+            new_status=OrderStatus.PENDING_PAYMENT.value if pay_online else OrderStatus.NEW.value,
+            changed_by_user_id=None,
+            reason="Order placed online - awaiting payment" if pay_online else "Order placed online",
         ))
         db.add(online)
+        payment = online_pay.prepare_payment(
+            db, order=order, business=business, location=location, return_origin=return_origin,
+        ) if pay_online else None
         await db.commit()
     except IntegrityError:
         # A concurrent submit with the same key won the unique constraint.
@@ -795,6 +925,11 @@ async def submit_order(slug: str, request: Request, body: OrderIn, db: AsyncSess
         raise
 
     await db.refresh(order)
+    if pay_online:
+        # No usage / kitchen event until the payment is verified (online_pay.apply_event).
+        await online_pay.attach_session(db, payment, business, public_base_url=_public_base(request))
+        await db.refresh(payment)
+        return _order_out(order, online, location=_brief(location), payment=payment)
     try:
         from backend.app.bot.usage_tracker import increment_usage
         await increment_usage(db, business.id, business.timezone, orders_created=1, revenue_cents=order.total_cents)
@@ -872,6 +1007,7 @@ async def track_order(token: str, request: Request, response: Response, db: Asyn
              message="Too many lookups. Please wait a moment.")
         raise NotFoundError("Order")
     _, order, business = row
+    payment = await _payment_for(db, order)
     items = []
     for it in order.items:
         opts = [str(o.get("option_name") or o.get("name") or "") for o in (it.selected_options_snapshot or [])]
@@ -888,7 +1024,9 @@ async def track_order(token: str, request: Request, response: Response, db: Asyn
         status=order.status,
         status_label=STATUS_LABELS.get(order.status, "Received"),
         payment_status=order.payment_status,
-        payment_label=PAYMENT_LABELS.get(order.payment_status, order.payment_status),
+        payment_label=(ONLINE_PAYMENT_LABELS.get(order.payment_status)
+                       if order.payment_method == "ONLINE" and order.payment_status in ONLINE_PAYMENT_LABELS
+                       else PAYMENT_LABELS.get(order.payment_status, order.payment_status)),
         payment_method=order.payment_method,
         # POPIA minimisation: the token holder sees a first name, never the phone.
         customer_first_name=(order.customer_name or "").split(" ")[0] or None,
@@ -900,6 +1038,9 @@ async def track_order(token: str, request: Request, response: Response, db: Asyn
         created_at=order.created_at,
         updated_at=order.updated_at,
         location=_brief(await _order_location(db, order)),
+        payment=(TrackingPayment(provider=payment.provider, status=payment.status, expires_at=payment.expires_at,
+                                 redirect_url=payment.redirect_url if payment.status == "PENDING" else None)
+                 if payment else None),
         items=items,
     )
 
@@ -913,6 +1054,12 @@ def _settings_out(b: Business) -> SettingsOut:
         hours=_hours(b), uses_business_hours=b.online_ordering_hours is None,
         payment_methods=list(b.online_ordering_payment_methods or []),
         prep_minutes=b.online_ordering_prep_minutes, status=_status(b),
+        online_payment_enabled=b.online_payment_enabled, online_payment_provider=b.online_payment_provider,
+        online_payment_credentials_verified=b.online_payment_credentials_verified,
+        online_payment_expiry_minutes=b.online_payment_expiry_minutes,
+        online_payment_available=online_pay.online_payment_available(b, None),
+        provider_refunds_enabled=b.provider_refunds_enabled,
+        support_phone=b.support_phone, support_whatsapp=b.support_whatsapp, support_email=b.support_email,
     )
 
 
@@ -953,6 +1100,18 @@ async def update_settings(
         b.online_ordering_payment_methods = list(body.payment_methods)
     if body.prep_minutes is not None:
         b.online_ordering_prep_minutes = body.prep_minutes
+    fields = body.model_fields_set
+    if "online_payment_enabled" in fields or "online_payment_provider" in fields:
+        new_enabled = b.online_payment_enabled if body.online_payment_enabled is None else body.online_payment_enabled
+        new_provider = b.online_payment_provider if body.online_payment_provider is None else body.online_payment_provider
+        online_pay.validate_enable(new_provider, new_enabled, verified=b.online_payment_credentials_verified)
+        b.online_payment_enabled = new_enabled
+        b.online_payment_provider = new_provider
+    if body.online_payment_expiry_minutes is not None:
+        b.online_payment_expiry_minutes = body.online_payment_expiry_minutes
+    for fld in ("support_phone", "support_whatsapp", "support_email"):
+        if fld in fields:  # an explicit null clears it
+            setattr(b, fld, getattr(body, fld))
     await db.flush()
     after = _settings_out(b).model_dump(mode="json")
     db.add(AuditEvent(

@@ -42,6 +42,12 @@ class BusinessLocation(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # Migration 0058c. Stored only: the printing module reads printer_profile.
     printer_profile: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     qr_asset_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # Migration 0058g. NULL = follow the business.
+    online_payment_enabled: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    online_payment_provider: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    support_phone: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    support_whatsapp: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    support_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
 
 class BusinessDomain(Base, UUIDPrimaryKeyMixin, TimestampMixin):

@@ -81,15 +81,18 @@ async def test_refund_success_with_mock_provider_marks_order_refunded():
     user = make_user()
     order = make_order(user.business_id, payment_status="PAID")
     business = make_business(user.business_id, payment_provider="MOCK")
-    db = FakeDB([FakeResult(scalar=order), FakeResult(scalar=business)])
+    # order (locked), idempotency lookup (none), business, already-refunded sum (0)  [0058g contract]
+    db = FakeDB([FakeResult(scalar=order), FakeResult(scalar=None), FakeResult(scalar=business), FakeResult(scalar=0)])
 
-    result = await refund_order_payment(order_id=order.id, body=RefundRequest(), user=user, db=db)
+    result = await refund_order_payment(
+        order_id=order.id, body=RefundRequest(reason="duplicate charge", idempotency_key="key-success-1"),
+        user=user, db=db)
 
     assert result.success is True
     assert result.status == "COMPLETED"
     assert order.payment_status == "REFUNDED"
     assert order.refund_amount_cents == 9000
-    assert db.commits == 1
+    assert db.commits == 2  # IN_FLIGHT guard row committed first, then the outcome
     audit_events = [o for o in db.added if isinstance(o, AuditEvent)]
     assert len(audit_events) == 1
     assert audit_events[0].action == "order.payment.refund_attempted"
@@ -99,9 +102,11 @@ async def test_refund_manual_required_does_not_change_payment_status():
     user = make_user()
     order = make_order(user.business_id, payment_status="PAID")
     business = make_business(user.business_id, payment_provider="DIRECT_EFT")
-    db = FakeDB([FakeResult(scalar=order), FakeResult(scalar=business)])
+    db = FakeDB([FakeResult(scalar=order), FakeResult(scalar=None), FakeResult(scalar=business), FakeResult(scalar=0)])
 
-    result = await refund_order_payment(order_id=order.id, body=RefundRequest(), user=user, db=db)
+    result = await refund_order_payment(
+        order_id=order.id, body=RefundRequest(reason="customer request", idempotency_key="key-manual-1"),
+        user=user, db=db)
 
     assert result.success is False
     assert result.status == "MANUAL_REQUIRED"

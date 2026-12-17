@@ -16,6 +16,34 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 
+class NotConfigured(Exception):
+    """A provider slot exists but has no real integration behind it (yet).
+
+    Raised instead of guessing: an unconfigured provider must never return a
+    plausible-looking link, status or refund result."""
+
+
+@dataclass
+class OnlineSession:
+    """Result of creating a hosted-checkout session for an online (public storefront) order."""
+    redirect_url: str | None
+    provider_session_id: str | None = None
+
+
+@dataclass
+class OnlineStatus:
+    """A provider's own server-side answer about one payment (authenticated status poll).
+
+    outcome: PAID | FAILED | CANCELLED | PENDING. amount/currency are what the provider
+    says it collected; they are verified against the server-held amount before anything is
+    marked paid."""
+    outcome: str
+    amount_cents: int | None = None
+    currency: str | None = None
+    provider_reference: str | None = None
+    event_id: str | None = None
+
+
 @dataclass
 class RefundResult:
     """
@@ -141,6 +169,24 @@ class PaymentProvider(ABC):
         RefundResult(success=False, status="FAILED", error="...") rather than
         silently refunding the full amount).
         """
+
+    async def create_online_session(
+        self, business, *, reference: str, amount_cents: int, currency: str,
+        return_origin: str, public_base_url: str,
+    ) -> OnlineSession:
+        """Create a hosted-checkout session for the public storefront.
+
+        Default: the provider's ordinary payment link for a standalone amount, tagged
+        ``online_pay:<reference>`` so the provider's webhook can be routed back to the
+        online-payment state machine. Providers with a richer API override this."""
+        url = await self.create_payment_link(
+            None, business, amount_cents=amount_cents, external_reference=f"online_pay:{reference}")
+        return OnlineSession(redirect_url=url)
+
+    async def query_online_status(self, payment, business) -> OnlineStatus | None:
+        """Authenticated server-to-server status check. None = this provider does not support
+        it (the poll then never marks anything paid; only a verified webhook can)."""
+        return None
 
     @abstractmethod
     async def check_health(self, business) -> ProviderHealthStatus:
