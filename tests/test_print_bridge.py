@@ -136,3 +136,53 @@ def test_requires_token(server):
     status, _ = _post(base, "/drawer", {"profile": "CUSTOMER_RECEIPT"}, token="wrong-token-wrong-token")
     assert status == 401
     assert not out.exists()
+
+
+# ── dedupe key is (printer profile, job_id), never job_id alone ──────────────
+
+def test_registry_scopes_job_ids_per_profile(tmp_path):
+    reg = bridge.JobRegistry(str(tmp_path / "j.json"))
+    assert reg.claim("order:1", "CUSTOMER_RECEIPT")
+    assert reg.claim("order:1", "KITCHEN")  # same id, other printer: NOT a duplicate
+    assert not reg.claim("order:1", "KITCHEN")  # in flight on the same printer
+    reg.complete("order:1", "CUSTOMER_RECEIPT")
+    reg.complete("order:1", "KITCHEN")
+    assert not reg.claim("order:1", "CUSTOMER_RECEIPT")
+    assert not reg.claim("order:1", "KITCHEN")
+    # survives a restart, still per profile
+    again = bridge.JobRegistry(str(tmp_path / "j.json"))
+    assert not again.claim("order:1", "KITCHEN") and again.claim("order:1", "BAR")
+    # release only frees that profile's claim
+    reg.claim("x", "A")
+    reg.claim("x", "B")
+    reg.release("x", "A")
+    assert reg.claim("x", "A") and not reg.claim("x", "B")
+
+
+def test_registry_profile_name_cannot_collide_with_job_id(tmp_path):
+    reg = bridge.JobRegistry()
+    assert reg.claim("b:c", "a")
+    assert reg.claim("c", "a:b")  # ("a","b:c") vs ("a:b","c") are different jobs
+
+
+def test_same_job_id_prints_on_both_printers_but_not_twice_on_one(server):
+    base, out, tmp, _ = server
+    payload = base64.b64encode(b"slip").decode()
+    job = {"job_id": "order:42:ticket", "data_base64": payload}
+    assert _post(base, "/print", {**job, "profile": "CUSTOMER_RECEIPT"})[1]["status"] == "printed"
+    assert _post(base, "/print", {**job, "profile": "KITCHEN"})[1]["status"] == "printed"
+    assert _post(base, "/print", {**job, "profile": "KITCHEN"})[1]["status"] == "duplicate"
+    assert _post(base, "/print", {**job, "profile": "CUSTOMER_RECEIPT"})[1]["status"] == "duplicate"
+    assert out.read_bytes() == b"slip" and (tmp / "kitchen.bin").read_bytes() == b"slip"
+
+
+def test_failed_send_on_one_printer_does_not_release_the_other(server):
+    base, _, tmp, config = server
+    config["printers"]["KITCHEN"]["file_path"] = str(tmp)  # a directory: fails
+    payload = base64.b64encode(b"s").decode()
+    job = {"job_id": "o:9", "data_base64": payload}
+    assert _post(base, "/print", {**job, "profile": "CUSTOMER_RECEIPT"})[1]["status"] == "printed"
+    assert _post(base, "/print", {**job, "profile": "KITCHEN"})[0] == 502
+    config["printers"]["KITCHEN"]["file_path"] = str(tmp / "k2.bin")
+    assert _post(base, "/print", {**job, "profile": "KITCHEN"})[1]["status"] == "printed"  # retry allowed
+    assert _post(base, "/print", {**job, "profile": "CUSTOMER_RECEIPT"})[1]["status"] == "duplicate"
