@@ -1161,7 +1161,8 @@ async def summary(
     since = datetime.now(timezone.utc) - timedelta(days=days)
     from shared.enums import IN_STORE_ORDER_SOURCES
     in_person_sources = sorted(s for s in IN_STORE_ORDER_SOURCES if s != OrderSource.WEB.value)
-    counted = (Order.status != OrderStatus.CANCELLED.value) & (
+    # An unpaid online order (PENDING_PAYMENT) is not a sale until a verified payment releases it.
+    counted = Order.status.notin_((OrderStatus.CANCELLED.value, OrderStatus.PENDING_PAYMENT.value)) & (
         Order.payment_status.notin_(("VOIDED", "REFUNDED")))
     is_web = Order.source == OrderSource.WEB.value
     is_in_person = Order.source.in_(in_person_sources)

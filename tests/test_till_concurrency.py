@@ -189,6 +189,7 @@ async def test_close_till_locks_the_session_row():
         FakeResult(scalar=0),  # allocation-based cash sum (none — legacy order, no allocation rows)
         FakeResult(items=[]),
         FakeResult(items=[]),
+        FakeResult(scalar=0),  # external CASH refunds recorded against this register (0058g)
     ])
 
     await close_till(

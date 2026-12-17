@@ -679,3 +679,13 @@ class TestProviderRoutingAndBenignDuplicates:
         late = await _send(client, _event(j["payment"]["reference"], total=j["total_cents"]))
         assert late.json()["result"] == "FLAGGED_AFTER_CLOSE"
         assert (await _order(db, shop, j["order_number"])).status == "CANCELLED"
+
+
+class TestSummaryExcludesUnpaidOnlineOrders:
+    async def test_pending_payment_order_is_not_counted_as_a_sale_until_paid(self, db, client, shop):
+        j = await _place(client, db, shop)
+        s0 = (await client.get("/v1/business/online-ordering/summary", headers=_mgr(shop["biz"]))).json()
+        assert s0["online_orders"] == 0 and s0["online_sales_cents"] == 0 and s0["online_open_orders"] == 0
+        await _send(client, _event(j["payment"]["reference"], total=j["total_cents"]))
+        s1 = (await client.get("/v1/business/online-ordering/summary", headers=_mgr(shop["biz"]))).json()
+        assert s1["online_orders"] == 1 and s1["online_sales_cents"] == j["total_cents"]

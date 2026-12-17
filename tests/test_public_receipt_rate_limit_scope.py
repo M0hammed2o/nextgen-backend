@@ -221,6 +221,8 @@ _EXPECTED_FIXED_SCOPE_ROUTES: dict[str, str] = {
     # 2026-12-16, multi-location: custom-domain resolution (one shared bucket
     # however many ?domain= values a client tries).
     "backend.app.api.v1.routes_online_ordering.resolve_domain": "online_resolve",
+    # 2026-12-17, online payments (0058g): {token} is a path parameter, same BUG-0077 shape.
+    "backend.app.api.v1.routes_online_payments.refresh_payment": "online_track_refresh",
 }
 
 

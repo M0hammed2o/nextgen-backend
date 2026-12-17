@@ -16,12 +16,13 @@ def _script():
     return ScriptDirectory.from_config(cfg)
 
 
-def test_single_head_and_kitchen_migrations_follow_0058c():  # the head moved to 0058f (staff register binding)
+def test_single_head_and_kitchen_migrations_follow_0058c():  # the head moved to 0058g (online payments)
     script = _script()
-    assert script.get_heads() == ["0058f_staff_register_binding"]
+    assert script.get_heads() == ["0058g_online_payments"]
     assert script.get_revision("0058d_kitchen_ticket_mode").down_revision == "0058c_multi_location_pos"
     assert script.get_revision("0058e_kitchen_ticket_overrides").down_revision == "0058d_kitchen_ticket_mode"
     assert script.get_revision("0058f_staff_register_binding").down_revision == "0058e_kitchen_ticket_overrides"
+    assert script.get_revision("0058g_online_payments").down_revision == "0058f_staff_register_binding"
 
 
 def test_souk_release_revision_ids_are_not_in_this_chain():
