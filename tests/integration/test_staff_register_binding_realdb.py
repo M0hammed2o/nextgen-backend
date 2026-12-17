@@ -214,16 +214,50 @@ class TestJoinSharedRegister:
             await db.commit()
             await _drop(db, t["biz"])
 
-    async def test_joining_two_locations_binds_both_and_a_claim_is_then_required(self, client, aicha):
+    async def test_staff_bound_to_one_location_cannot_join_another(self, client, aicha):
+        # CONTRACT CHANGE (owner decision 2026-12-17, M1): the earlier behaviour
+        # let one STAFF user bind two locations at once. Staff now operate only
+        # at their own location.
         a = await _manager_register(client, aicha, aicha["dubai"])
         b = await _manager_register(client, aicha, aicha["summer"])
-        await _join(client, aicha, a["id"])
-        await _join(client, aicha, b["id"])
-        r = await client.post(f"{POS}/orders", headers=_h(aicha, U2), json=_sale(aicha))
-        assert r.status_code == 409 and _code(r) == "REGISTER_REQUIRED", r.text  # which one?
-        for loc in (aicha["dubai"], aicha["summer"]):
-            r = await client.post(f"{POS}/orders", headers=_h(aicha, U2, loc=loc), json=_sale(aicha))
-            assert r.status_code == 201 and r.json()["location_id"] == str(loc.id), r.text
+        assert (await _join(client, aicha, a["id"])).status_code == 200
+        r = await _join(client, aicha, b["id"])
+        assert r.status_code == 403 and _code(r) == "LOCATION_MISMATCH", r.text
+        assert "leave" in r.json()["error"]["message"].lower()
+        r = await client.post(f"{POS}/orders", headers=_h(aicha, U2, loc=aicha["summer"]), json=_sale(aicha))
+        assert r.status_code == 403 and _code(r) == "LOCATION_MISMATCH", r.text
+
+    async def test_leave_then_join_another_location_is_allowed(self, client, aicha):
+        a = await _manager_register(client, aicha, aicha["dubai"])
+        b = await _manager_register(client, aicha, aicha["summer"])
+        assert (await _join(client, aicha, a["id"])).status_code == 200
+        assert (await _leave(client, aicha, a["id"])).status_code == 200
+        assert (await _join(client, aicha, b["id"])).status_code == 200
+        r = await client.post(f"{POS}/orders", headers=_h(aicha, U2, loc=aicha["summer"]), json=_sale(aicha))
+        assert r.status_code == 201, r.text
+
+    async def test_second_register_at_the_same_location_is_allowed(self, client, aicha):
+        a = await _manager_register(client, aicha, aicha["dubai"], register="Main")
+        b = await _manager_register(client, aicha, aicha["dubai"], register="Second")
+        assert (await _join(client, aicha, a["id"])).status_code == 200
+        assert (await _join(client, aicha, b["id"])).status_code == 200
+
+    async def test_cannot_join_a_register_at_an_inactive_location(self, db, client, aicha):
+        a = await _manager_register(client, aicha, aicha["dubai"])
+        aicha["dubai"].is_active = False
+        await db.commit()
+        try:
+            r = await _join(client, aicha, a["id"])
+            assert r.status_code == 404 and _code(r) == "LOCATION_NOT_FOUND", r.text
+        finally:
+            aicha["dubai"].is_active = True
+            await db.commit()
+
+    async def test_manager_may_join_registers_at_two_locations(self, client, aicha):
+        a = await _manager_register(client, aicha, aicha["dubai"])
+        b = await _manager_register(client, aicha, aicha["summer"])
+        for t in (a, b):
+            assert (await _join(client, aicha, t["id"], user=MGR, role="MANAGER")).status_code == 200
 
 
 class TestManagersAreUnrestricted:
