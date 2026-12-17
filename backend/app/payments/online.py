@@ -44,7 +44,11 @@ from shared.models.order import Order, OrderEvent
 logger = logging.getLogger("nextgen.payments.online")
 
 # Providers a business may be configured with for online payment. SIMULATED is local/test only.
-ONLINE_PROVIDER_NAMES = ("SIMULATED", "YOCO", "PAYFAST", "IKHOKA", "STITCH", "CAPITEC")
+# IKHOKA and STITCH are deliberately NOT here (review finding M1): their webhook parsers return
+# amount_cents=None, so apply_event would flag every payment AMOUNT_MISMATCH and an online order
+# could never settle. Re-add each only once its webhook parses and verifies the paid amount.
+ONLINE_PROVIDER_NAMES = ("SIMULATED", "YOCO", "PAYFAST", "CAPITEC")
+ONLINE_PROVIDERS_PENDING_AMOUNT_PARSING = ("IKHOKA", "STITCH")
 ONLINE_ORDER_PREFIX = "online_pay:"
 
 OPT_ONLINE = "pay_online"
@@ -113,6 +117,11 @@ def checkout_options(business: Business, location: BusinessLocation | None, meth
 
 def validate_enable(provider: str | None, enabling: bool, *, verified: bool) -> None:
     """Manager/owner switching online payment on (or changing the provider while on)."""
+    if provider is not None and provider.upper() in ONLINE_PROVIDERS_PENDING_AMOUNT_PARSING:
+        raise AppError("PAYMENT_PROVIDER_NOT_ALLOWED",
+                       f"{provider.upper()} cannot be used for online ordering yet: its payment "
+                       "notifications do not carry a verifiable paid amount, so orders could not be "
+                       "confirmed. Choose another provider.", 422)
     if provider is not None and provider.upper() not in ONLINE_PROVIDER_NAMES:
         raise AppError("PAYMENT_PROVIDER_NOT_ALLOWED", "That payment provider is not supported", 422)
     if not enabling:
@@ -280,9 +289,16 @@ async def apply_event(
     (webhook signature / authenticated status query); business_id comes from the payment row,
     never from the payload. Idempotent per (provider, event_id)."""
     provider = provider.upper()
+    # Lock order is ORDER then PAYMENT everywhere (staff cancel locks the order first): find the
+    # payment unlocked, lock its order, then lock + refresh the payment.
     payment = (await db.execute(select(OnlinePayment).where(
-        OnlinePayment.reference == reference, OnlinePayment.provider == provider).with_for_update()
-    )).scalar_one_or_none()
+        OnlinePayment.reference == reference, OnlinePayment.provider == provider))).scalar_one_or_none()
+    if payment is not None and (business_id is None or payment.business_id == business_id):
+        order = (await db.execute(select(Order).where(
+            Order.id == payment.order_id, Order.business_id == payment.business_id).with_for_update()
+        )).scalar_one()
+        payment = (await db.execute(select(OnlinePayment).where(OnlinePayment.id == payment.id)
+                                    .with_for_update().execution_options(populate_existing=True))).scalar_one()
     if payment is None or (business_id is not None and payment.business_id != business_id):
         # A provider webhook is verified with ONE business's secret (its URL carries that business_id):
         # it may only settle that business's own payments.
@@ -295,8 +311,6 @@ async def apply_event(
         await db.rollback()
         return "DUPLICATE_EVENT"
 
-    order = (await db.execute(select(Order).where(
-        Order.id == payment.order_id, Order.business_id == payment.business_id).with_for_update())).scalar_one()
     inventory_enabled = bool((await db.execute(select(Business.inventory_enabled).where(
         Business.id == payment.business_id))).scalar_one())
     now = _now()
@@ -397,18 +411,26 @@ async def expire_overdue(db: AsyncSession, *, now: datetime | None = None, limit
     """Sweep: PENDING payments past their deadline -> EXPIRED, order CANCELLED, stock restored.
     Safe to run concurrently (SKIP LOCKED) and repeatedly. Returns how many were expired."""
     now = now or _now()
-    rows = (await db.execute(select(OnlinePayment).where(
+    # Lock order is ORDER then PAYMENT (same as staff cancel / apply_event): list candidates
+    # unlocked, then per row lock the order, then the payment (SKIP LOCKED + re-check).
+    rows = (await db.execute(select(OnlinePayment.id, OnlinePayment.order_id, OnlinePayment.business_id).where(
         OnlinePayment.status == "PENDING", OnlinePayment.expires_at <= now,
-    ).order_by(OnlinePayment.expires_at).limit(limit).with_for_update(skip_locked=True))).scalars().all()
+    ).order_by(OnlinePayment.expires_at).limit(limit))).all()
     n = 0
-    for payment in rows:
+    for pid, order_id, business_id in rows:
         order = (await db.execute(select(Order).where(
-            Order.id == payment.order_id, Order.business_id == payment.business_id).with_for_update())).scalar_one()
+            Order.id == order_id, Order.business_id == business_id).with_for_update())).scalar_one()
+        payment = (await db.execute(select(OnlinePayment).where(
+            OnlinePayment.id == pid, OnlinePayment.status == "PENDING", OnlinePayment.expires_at <= now)
+            .with_for_update(skip_locked=True).execution_options(populate_existing=True))).scalar_one_or_none()
+        if payment is None:  # settled / closed / taken by another sweeper meanwhile
+            await db.rollback()
+            continue
         inv = bool((await db.execute(select(Business.inventory_enabled).where(
-            Business.id == payment.business_id))).scalar_one())
+            Business.id == business_id))).scalar_one())
         await _close_unpaid(db, payment, order, inv, "EXPIRED", "Payment not received in time")
+        await db.commit()
         n += 1
-    await db.commit()
     return n
 
 

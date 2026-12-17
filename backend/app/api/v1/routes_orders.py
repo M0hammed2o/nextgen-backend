@@ -1089,6 +1089,14 @@ async def update_payment_status(
         raise NotFoundError("Order", str(order_id))
     await assert_can_mutate_order_location(db, user, order.location_id, pos_ctx)
 
+    if order.status == "PENDING_PAYMENT":
+        raise AppError(
+            "ORDER_PENDING_ONLINE_PAYMENT",
+            "This order is waiting for the customer's online payment; it cannot be marked paid "
+            "manually. Cancel it, or wait for the payment provider to confirm.",
+            409,
+        )
+
     new_status = body.payment_status
     old_payment_status = order.payment_status
 
