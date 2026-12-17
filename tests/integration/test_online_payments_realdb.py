@@ -689,3 +689,68 @@ class TestSummaryExcludesUnpaidOnlineOrders:
         await _send(client, _event(j["payment"]["reference"], total=j["total_cents"]))
         s1 = (await client.get("/v1/business/online-ordering/summary", headers=_mgr(shop["biz"]))).json()
         assert s1["online_orders"] == 1 and s1["online_sales_cents"] == j["total_cents"]
+
+
+class TestManualPaymentCannotBypassPendingOnlinePayment:
+    async def test_patch_payment_on_pending_payment_order_is_409(self, db, client, shop):
+        j = await _place(client, db, shop)
+        o = await _order(db, shop, j["order_number"])
+        assert o.status == "PENDING_PAYMENT"
+        r = await client.patch(f"/v1/business/orders/{o.id}/payment", headers=_mgr(shop["biz"]),
+                               json={"payment_status": "PAID", "payment_method": "MANUAL"})
+        assert r.status_code == 409, r.text
+        assert r.json()["error"]["code"] == "ORDER_PENDING_ONLINE_PAYMENT"
+        assert (await _order(db, shop, j["order_number"])).payment_status != "PAID"
+
+
+class TestLockOrdering:
+    async def test_apply_event_does_not_hold_the_payment_lock_while_waiting_for_the_order(self, db, client, shop):
+        """L2: staff cancel locks order -> payment; apply_event must also take the order lock
+        first. Session A holds the order lock (as the cancel route does); webhook B blocks on it.
+        A must still be able to lock the payment row NOWAIT -- if B had already locked the
+        payment (old order: payment -> order) that would fail, i.e. a deadlock in the making."""
+        import asyncio
+        from sqlalchemy import text
+        from backend.app.payments.online import apply_event
+
+        j = await _place(client, db, shop)
+        o = await _order(db, shop, j["order_number"])
+        ref = j["payment"]["reference"]
+        factory = get_session_factory()
+
+        async def webhook():
+            async with factory() as s:
+                return await apply_event(
+                    s, provider="SIMULATED", event_id=uuid.uuid4().hex, reference=ref, outcome="PAID",
+                    amount_cents=j["total_cents"], currency="ZAR", provider_reference="sim-1")
+
+        async with factory() as a:
+            await a.execute(select(Order).where(Order.id == o.id).with_for_update())
+            task = asyncio.create_task(webhook())
+            for _ in range(100):
+                await asyncio.sleep(0.05)
+                waiting = (await a.execute(text(
+                    "select count(*) from pg_stat_activity where wait_event_type='Lock' "
+                    "and datname=current_database()"))).scalar_one()
+                if waiting:
+                    break
+            assert waiting, "webhook never blocked on the order lock"
+            got = await a.execute(select(OnlinePayment.id).where(
+                OnlinePayment.order_id == o.id).with_for_update(nowait=True))
+            assert got.scalar_one() is not None
+            await a.commit()
+        assert await asyncio.wait_for(task, 10) == "PAID"
+
+    async def test_concurrent_staff_cancel_and_webhook_never_deadlock(self, db, client, shop):
+        import asyncio
+        results = []
+        for _ in range(4):
+            j = await _place(client, db, shop)
+            o = await _order(db, shop, j["order_number"])
+            cancel = client.post(f"/v1/business/orders/{o.id}/status", headers=_mgr(shop["biz"]),
+                                 json={"status": "CANCELLED", "reason": "race"})
+            hook = _send(client, _event(j["payment"]["reference"], total=j["total_cents"]))
+            c, h = await asyncio.gather(cancel, hook)
+            results.append((c.status_code, h.status_code))
+            assert c.status_code in (200, 409), c.text
+            assert h.status_code == 200, h.text

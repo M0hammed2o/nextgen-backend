@@ -134,3 +134,30 @@ class TestTrustedProxyClientIp:
         s = pathlib.Path("start.sh").read_text()
         assert '${FORWARDED_ALLOW_IPS:-*}' not in s
         assert "--no-proxy-headers" in s or "--forwarded-allow-ips" not in s
+
+
+class TestProvidersWithoutAmountParsingAreNotOnlineProviders:
+    """M1: iKhoka/Stitch webhooks return amount_cents=None, so apply_event would flag every
+    payment AMOUNT_MISMATCH and an order could never settle. They must not be enableable for
+    online ordering until their webhooks parse amounts."""
+
+    def test_not_in_online_provider_names(self):
+        from backend.app.payments.online import ONLINE_PROVIDER_NAMES
+        assert "IKHOKA" not in ONLINE_PROVIDER_NAMES
+        assert "STITCH" not in ONLINE_PROVIDER_NAMES
+
+    @pytest.mark.parametrize("name", ["IKHOKA", "stitch", "Ikhoka"])
+    @pytest.mark.parametrize("enabling", [True, False])
+    def test_validate_enable_rejects_with_documented_reason(self, name, enabling):
+        from backend.app.core.errors import AppError
+        from backend.app.payments.online import validate_enable
+        with pytest.raises(AppError) as ei:
+            validate_enable(name, enabling, verified=True)
+        assert ei.value.code == "PAYMENT_PROVIDER_NOT_ALLOWED"
+        assert "amount" in ei.value.message.lower()
+
+    def test_not_available_even_if_a_row_was_configured_before(self):
+        from backend.app.payments.online import online_payment_available
+        b = types.SimpleNamespace(online_payment_enabled=True, online_payment_provider="IKHOKA",
+                                  online_payment_credentials_verified=True)
+        assert online_payment_available(b, None) is False
