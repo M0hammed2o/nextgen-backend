@@ -48,7 +48,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 DEFAULT_PORT = 9107
 LOOPBACK = "127.0.0.1"
 MAX_BODY_BYTES = 2 * 1024 * 1024  # a receipt is a few KB; this is generous
@@ -207,7 +207,7 @@ def drawer_pulse(pin: int = 2, on_time: int = 0x19, off_time: int = 0xFA) -> byt
 
 
 class JobRegistry:
-    """Drops a repeated job_id (print retry, reconnect, two tabs, a lost HTTP
+    """Drops a repeated (printer profile, job_id) pair (print retry, reconnect, two tabs, a lost HTTP
     response replayed by the till). Claimed before sending, released if the
     send fails so a deliberate retry can still go through. Entries live 24 h.
     Optionally persisted to `journal_path` so a bridge restart keeps them."""
@@ -231,18 +231,27 @@ class JobRegistry:
         now = self._clock()
         self._done = {k: t for k, t in self._done.items() if now - t < self.TTL_SECONDS}
 
-    def claim(self, job_id: str) -> bool:
+    @staticmethod
+    def _key(job_id: str, profile: str) -> str:
+        # The dedupe identity is (printer profile, job_id): one order id is
+        # legitimately sent to several printers (receipt + kitchen). A JSON
+        # array keeps the pair unambiguous whatever characters either holds.
+        return json.dumps([profile or "", job_id], separators=(",", ":"))
+
+    def claim(self, job_id: str, profile: str = "") -> bool:
+        key = self._key(job_id, profile)
         with self._lock:
             self._prune()
-            if job_id in self._done or job_id in self._inflight:
+            if key in self._done or key in self._inflight:
                 return False
-            self._inflight.add(job_id)
+            self._inflight.add(key)
             return True
 
-    def complete(self, job_id: str) -> None:
+    def complete(self, job_id: str, profile: str = "") -> None:
+        key = self._key(job_id, profile)
         with self._lock:
-            self._inflight.discard(job_id)
-            self._done[job_id] = self._clock()
+            self._inflight.discard(key)
+            self._done[key] = self._clock()
             if self._path:
                 try:
                     with open(self._path, "w", encoding="utf-8") as fh:
@@ -250,9 +259,9 @@ class JobRegistry:
                 except OSError:
                     log.warning("could not write job journal %s", self._path)
 
-    def release(self, job_id: str) -> None:
+    def release(self, job_id: str, profile: str = "") -> None:
         with self._lock:
-            self._inflight.discard(job_id)
+            self._inflight.discard(self._key(job_id, profile))
 
 
 # ── HTTP ─────────────────────────────────────────────────────────────────────
@@ -393,7 +402,7 @@ class Handler(BaseHTTPRequestHandler):
             copies = max(1, min(int(body.get("copies") or 1), 5))
             payload = payload * copies
 
-        if job_id is not None and not self.jobs.claim(job_id):
+        if job_id is not None and not self.jobs.claim(job_id, profile):
             self._json(200, {"status": "duplicate", "profile": profile, "job_id": job_id})
             return
 
@@ -401,7 +410,7 @@ class Handler(BaseHTTPRequestHandler):
             detail = dispatch(payload, printer)
         except Exception as exc:
             if job_id is not None:
-                self.jobs.release(job_id)
+                self.jobs.release(job_id, profile)
             # A print failure must be reported clearly and NEVER retried
             # automatically — the sale is already saved server-side, and the
             # cashier decides whether to reprint.
@@ -415,7 +424,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if job_id is not None:
-            self.jobs.complete(job_id)
+            self.jobs.complete(job_id, profile)
         self._json(200, {"status": "printed", "profile": profile, "transport": detail,
                          "bytes": len(payload)})
 

@@ -16,10 +16,10 @@ rationale.
 """
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import func, or_, select
 from sqlalchemy import update as sa_update
 from sqlalchemy.exc import IntegrityError, MultipleResultsFound
@@ -64,7 +64,7 @@ from shared.models.business import Business
 from shared.models.order import Order, OrderEvent, OrderItem
 from shared.models.pos_payment import POSPaymentAllocation, POSPaymentLinkIntent
 from shared.models.location import BusinessLocation
-from shared.models.till import TillCashMovement, TillSession
+from shared.models.till import TillCashMovement, TillSession, TillSessionOperator
 from shared.models.user import BusinessUser
 from shared.utils import format_order_number
 
@@ -244,16 +244,27 @@ class TillCloseRequest(BaseModel):
     notes: str | None = Field(default=None, max_length=1000)
 
 
+def _non_blank_reason(v: str) -> str:
+    v = (v or "").strip()
+    if not v:
+        raise ValueError("A reason is required")
+    return v
+
+
 class TillCashMovementRequest(BaseModel):
     kind: str = Field(pattern=r"^(CASH_IN|CASH_OUT)$")
     amount_cents: int = Field(gt=0, le=100_000_000)
     reason: str = Field(min_length=1, max_length=255)
     idempotency_key: str | None = Field(default=None, max_length=128)
 
+    _reason = field_validator("reason")(_non_blank_reason)
+
 
 class DrawerOpenRequest(BaseModel):
     reason: str = Field(default="No sale", min_length=1, max_length=255)
     idempotency_key: str | None = Field(default=None, max_length=128)
+
+    _reason = field_validator("reason")(_non_blank_reason)
 
 
 class DrawerEventRequest(BaseModel):
@@ -263,6 +274,34 @@ class DrawerEventRequest(BaseModel):
     register_id: str | None = Field(default=None, max_length=64,
                                     description="Till session id, or register name")
     client_event_id: str | None = Field(default=None, max_length=128)
+
+    _reason = field_validator("reason")(_non_blank_reason)
+
+
+class TillOperatorResponse(BaseModel):
+    id: uuid.UUID
+    till_session_id: uuid.UUID
+    location_id: uuid.UUID | None
+    user_id: uuid.UUID
+    user_name: str | None = None
+    joined_at: datetime
+    left_at: datetime | None
+    model_config = {"from_attributes": True}
+
+
+class CashMovementListEntry(BaseModel):
+    """Manager cash-movement audit row (GET /pos/cash-movements)."""
+    id: uuid.UUID
+    till_session_id: uuid.UUID
+    register_name: str
+    location_id: uuid.UUID | None
+    location_name: str | None
+    kind: str
+    amount_cents: int
+    reason: str | None
+    created_by_user_id: uuid.UUID
+    created_by_name: str | None
+    created_at: datetime
 
 
 class TillCashMovementResponse(BaseModel):
@@ -414,6 +453,8 @@ class POSSettingsResponse(BaseModel):
     table_number_required: bool
     delivery_fee_cents: int
     max_staff_discount_cents: int
+    # Migration 0058f. NULL = no limit on a STAFF cash-out (owner/manager are never limited).
+    staff_cash_out_limit_cents: int | None = None
 
     # VAT — the till needs these to show a correct tax line before checkout
     vat_registered: bool = False
@@ -852,6 +893,7 @@ async def get_pos_settings(
         table_number_required=business.pos_table_number_required,
         delivery_fee_cents=business.delivery_fee_cents,
         max_staff_discount_cents=business.max_staff_discount_cents,
+        staff_cash_out_limit_cents=getattr(business, "staff_cash_out_limit_cents", None),
         vat_registered=business.vat_registered,
         vat_rate_basis_points=business.vat_rate_basis_points,
         vat_inclusive_pricing=business.vat_inclusive_pricing,
@@ -934,7 +976,7 @@ async def create_pos_payment_intent(
     if not isinstance(pos_ctx, PosLocationContext):
         pos_ctx = PosLocationContext(None, None)
     intent_location_id = await resolve_sale_location(db, user.business_id, None, pos_ctx, user) \
-        if pos_ctx.raw_location_id else None
+        if (pos_ctx.raw_location_id or pos_ctx.bound_location_ids is not None) else None
     if intent_location_id is not None:
         till_query = till_query.where(TillSession.location_id == intent_location_id)
         if pos_ctx.register_name:
@@ -2325,7 +2367,7 @@ async def open_till(
 ):
     if not isinstance(pos_ctx, PosLocationContext):  # direct (non-HTTP) callers
         pos_ctx = PosLocationContext(None, None)
-    location_id = await resolve_sale_location(db, user.business_id, body.location_id, pos_ctx, user)
+    location_id = await resolve_sale_location(db, user.business_id, body.location_id, pos_ctx, user, for_open=True)
     if location_id is None:
         # Pre-0058c path, unchanged (one till per business).
         existing = await db.execute(
@@ -2549,6 +2591,12 @@ async def close_till(
     session.variance_cents = variance
     session.notes = body.notes
     session.closing_summary = summary
+    # Everyone who joined this register is off it now.
+    await db.execute(sa_update(TillSessionOperator).where(
+        TillSessionOperator.till_session_id == session.id,
+        TillSessionOperator.business_id == user.business_id,
+        TillSessionOperator.left_at.is_(None),
+    ).values(left_at=session.closed_at))
 
     db.add(AuditEvent(
         scope=AuditScope.BUSINESS.value,
@@ -2689,6 +2737,14 @@ async def _add_cash_movement(
         # Cash in/out and drawer audit ship with location registers (0058c);
         # a tenant without locations keeps today's till unchanged.
         raise AppError("REGISTER_NOT_LOCATED", "Cash movements need a location register", 409)
+    if kind == "CASH_OUT" and user.role not in ("OWNER", "MANAGER"):
+        limit = (await db.execute(select(Business.staff_cash_out_limit_cents).where(
+            Business.id == user.business_id))).scalar_one_or_none()
+        if isinstance(limit, int) and amount_cents > limit:
+            raise AppError(
+                "CASH_OUT_LIMIT_EXCEEDED",
+                "This cash-out is over the limit set for staff. Ask a manager.", 422,
+                details={"limit_cents": limit, "amount_cents": amount_cents})
     movement = TillCashMovement(
         business_id=user.business_id, till_session_id=session.id, location_id=session.location_id,
         kind=kind, amount_cents=amount_cents, reason=reason, created_by_user_id=user.user_id,
@@ -2781,6 +2837,160 @@ async def record_drawer_open(
         db, user, session, kind="DRAWER_OPEN", amount_cents=0,
         reason=body.reason.strip(), idempotency_key=body.idempotency_key)
     return TillCashMovementResponse.model_validate(movement)
+
+
+async def _active_operator(db: AsyncSession, business_id: uuid.UUID, session_id: uuid.UUID, user_id: uuid.UUID):
+    return (await db.execute(select(TillSessionOperator).where(
+        TillSessionOperator.business_id == business_id,
+        TillSessionOperator.till_session_id == session_id,
+        TillSessionOperator.user_id == user_id,
+        TillSessionOperator.left_at.is_(None),
+    ))).scalar_one_or_none()
+
+
+@router.post(
+    "/till/{session_id}/join", response_model=TillOperatorResponse,
+    dependencies=[Depends(require_pos_enabled)],
+)
+async def join_till(
+    session_id: uuid.UUID,
+    user: AuthUser = Depends(require_staff_or_above),
+    db: AsyncSession = Depends(get_db),
+):
+    """Join an OPEN register as a shared operator (several staff share one
+    drawer at a stall). Server-side authorisation: afterwards this user may
+    work at the register's location until they leave or the register closes.
+    Idempotent; business and user come from the JWT. Audited."""
+    session = (await db.execute(
+        select(TillSession).where(TillSession.id == session_id, TillSession.business_id == user.business_id)
+        .with_for_update()
+    )).scalar_one_or_none()
+    if session is None:
+        raise NotFoundError("TillSession", str(session_id))
+    if session.status != "OPEN":
+        raise AppError("TILL_NOT_OPEN", "This register is closed", 409)
+    if session.location_id is None:
+        raise AppError("REGISTER_NOT_LOCATED", "Only location registers can be shared", 409)
+    existing = await _active_operator(db, user.business_id, session.id, user.user_id)
+    if existing is not None:
+        return TillOperatorResponse.model_validate(existing)
+    op = TillSessionOperator(
+        business_id=user.business_id, till_session_id=session.id, location_id=session.location_id,
+        user_id=user.user_id, joined_at=datetime.now(timezone.utc),
+    )
+    db.add(op)
+    db.add(AuditEvent(
+        scope=AuditScope.BUSINESS.value, business_id=user.business_id, actor_user_id=user.user_id,
+        action="pos.till.joined", target_type="till_session", target_id=session.id,
+        diff_json={"location_id": str(session.location_id), "register_name": session.register_name,
+                   "role": user.role},
+    ))
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        existing = await _active_operator(db, user.business_id, session_id, user.user_id)
+        if existing is None:
+            raise
+        return TillOperatorResponse.model_validate(existing)
+    await db.refresh(op)
+    return TillOperatorResponse.model_validate(op)
+
+
+@router.post(
+    "/till/{session_id}/leave", response_model=TillOperatorResponse,
+    dependencies=[Depends(require_pos_enabled)],
+)
+async def leave_till(
+    session_id: uuid.UUID,
+    user: AuthUser = Depends(require_staff_or_above),
+    db: AsyncSession = Depends(get_db),
+):
+    """Stop working at a shared register (the register itself stays open)."""
+    op = await _active_operator(db, user.business_id, session_id, user.user_id)
+    if op is None:
+        raise NotFoundError("TillSessionOperator", str(session_id))
+    op.left_at = datetime.now(timezone.utc)
+    reg = (await db.execute(select(TillSession).where(
+        TillSession.id == session_id, TillSession.business_id == user.business_id))).scalar_one_or_none()
+    db.add(AuditEvent(
+        scope=AuditScope.BUSINESS.value, business_id=user.business_id, actor_user_id=user.user_id,
+        action="pos.till.left", target_type="till_session", target_id=session_id,
+        diff_json={"location_id": str(op.location_id) if op.location_id else None,
+                   "register_name": reg.register_name if reg else None},
+    ))
+    await db.commit()
+    await db.refresh(op)
+    return TillOperatorResponse.model_validate(op)
+
+
+@router.get(
+    "/till/{session_id}/operators", response_model=list[TillOperatorResponse],
+    dependencies=[Depends(require_pos_enabled)],
+)
+async def list_till_operators(
+    session_id: uuid.UUID,
+    user: AuthUser = Depends(require_staff_or_above),
+    db: AsyncSession = Depends(get_db),
+):
+    """Who has joined this register (active and past), oldest first."""
+    session = await require_owned(db, TillSession, session_id, user.business_id, label="TillSession")
+    rows = (await db.execute(select(TillSessionOperator).where(
+        TillSessionOperator.business_id == user.business_id,
+        TillSessionOperator.till_session_id == session.id,
+    ).order_by(TillSessionOperator.joined_at))).scalars().all()
+    names = await _staff_names(db, user.business_id, {r.user_id for r in rows})
+    out = []
+    for r in rows:
+        item = TillOperatorResponse.model_validate(r)
+        item.user_name = names.get(r.user_id)
+        out.append(item)
+    return out
+
+
+@router.get(
+    "/cash-movements", response_model=list[CashMovementListEntry],
+    dependencies=[Depends(require_pos_enabled)],
+)
+async def list_cash_movements(
+    location_id: uuid.UUID | None = Query(None),
+    kind: str | None = Query(None, pattern=r"^(CASH_IN|CASH_OUT|DRAWER_OPEN)$"),
+    date_from: date | None = Query(None, description="Inclusive UTC calendar date (YYYY-MM-DD)"),
+    date_to: date | None = Query(None, description="Inclusive UTC calendar date (YYYY-MM-DD)"),
+    limit: int = Query(200, ge=1, le=1000),
+    user: AuthUser = Depends(require_owner_or_manager),
+    db: AsyncSession = Depends(get_db),
+):
+    """Manager audit of every cash in / cash out / drawer opening, newest
+    first, filtered by location, kind and date. Business from the JWT only."""
+    location_id = location_id if isinstance(location_id, uuid.UUID) else None
+    query = (
+        select(TillCashMovement, TillSession.register_name)
+        .join(TillSession, TillSession.id == TillCashMovement.till_session_id)
+        .where(TillCashMovement.business_id == user.business_id, TillSession.business_id == user.business_id)
+    )
+    if location_id is not None:
+        query = query.where(TillCashMovement.location_id == location_id)
+    if isinstance(kind, str):
+        query = query.where(TillCashMovement.kind == kind)
+    if isinstance(date_from, date):
+        query = query.where(TillCashMovement.created_at >= datetime.combine(date_from, time.min, tzinfo=timezone.utc))
+    if isinstance(date_to, date):
+        query = query.where(TillCashMovement.created_at < datetime.combine(date_to + timedelta(days=1), time.min,
+                                                                            tzinfo=timezone.utc))
+    rows = (await db.execute(query.order_by(TillCashMovement.created_at.desc()).limit(
+        limit if isinstance(limit, int) else 200))).all()
+    names = await _staff_names(db, user.business_id, {m.created_by_user_id for m, _ in rows})
+    loc_names = await _location_names(db, user.business_id, {m.location_id for m, _ in rows})
+    return [
+        CashMovementListEntry(
+            id=m.id, till_session_id=m.till_session_id, register_name=reg or "Main",
+            location_id=m.location_id, location_name=loc_names.get(m.location_id), kind=m.kind,
+            amount_cents=m.amount_cents, reason=m.reason, created_by_user_id=m.created_by_user_id,
+            created_by_name=names.get(m.created_by_user_id), created_at=m.created_at,
+        )
+        for m, reg in rows
+    ]
 
 
 @router.post(

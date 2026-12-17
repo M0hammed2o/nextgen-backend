@@ -31,7 +31,7 @@ async def test_pos_settings_full_response_characterisation():
     assert settings.model_dump() == {
         "pos_enabled": True, "digital_receipts_enabled": False,
         "cash_enabled": True, "card_enabled": True, "other_payment_enabled": False,
-        "table_number_required": False, "delivery_fee_cents": 0, "max_staff_discount_cents": 0,
+        "table_number_required": False, "delivery_fee_cents": 0, "max_staff_discount_cents": 0, "staff_cash_out_limit_cents": None,
         "vat_registered": False, "vat_rate_basis_points": 0, "vat_inclusive_pricing": True,
         "receipt_paper_width_mm": 80, "receipt_auto_print": True, "receipt_copies": 1,
         "print_kitchen_receipt": False, "kitchen_ticket_mode": None,

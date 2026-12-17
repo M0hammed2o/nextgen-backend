@@ -72,8 +72,17 @@ manager_router = APIRouter(prefix="/business/online-ordering", tags=["online-ord
 # Per-client-IP limits (shared buckets so a path parameter cannot multiply
 # them, same reasoning as the delivery webhook, BUG-0077), plus a per-tenant
 # ceiling on order submission so one storefront cannot be flooded from many IPs.
-MENU_IP_LIMIT = "120/minute"
-ORDER_IP_LIMIT = "10/minute"
+#
+# Souk venues put many customers behind ONE public IP (shared Wi-Fi), so the
+# per-IP numbers are high ceilings sized for ~50 customers (a tracking poll
+# every 10 s = ~300/min), not per-customer limits. The strict limits are keyed
+# on what identifies ONE customer's behaviour: the tracking token, and
+# (IP + idempotency key) for order submission.
+MENU_IP_LIMIT = "1200/minute"
+ORDER_IP_LIMIT = "120/minute"
+ORDER_KEY_LIMIT = "6/minute"      # per (IP, idempotency key): a retry storm on one order
+TRACK_TOKEN_LIMIT = "12/minute"   # per tracking token (a poll every 10 s is 6/min)
+TRACK_MISS_LIMIT = "60/minute"    # per IP: unknown/malformed tokens (guessing)
 # BUG-0292: the per-store ceiling is NOT a slowapi decorator any more. As a
 # decorator it was keyed by the raw slug and charged before the store was
 # looked up, so ~6 IPs at the per-IP cap could exhaust a real store's 60/min
@@ -82,7 +91,7 @@ ORDER_IP_LIMIT = "10/minute"
 # the honeypot and is not an idempotent replay, and it is much higher (the
 # per-IP cap above remains the main brake).
 ORDER_TENANT_LIMIT = "600/minute"
-TRACK_IP_LIMIT = "120/minute"
+TRACK_IP_LIMIT = "1200/minute"
 
 PAYMENT_METHODS = ("CASH", "CARD")
 DAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
@@ -130,6 +139,19 @@ def _charge_tenant_limit(business_id: uuid.UUID) -> None:
     from limits import parse
     if not limiter.limiter.hit(parse(ORDER_TENANT_LIMIT), "online_order_tenant", str(business_id)):
         raise AppError("STORE_BUSY", "This store is receiving a lot of orders. Please try again in a minute.", 429)
+
+
+def _hit(limit: str, scope: str, *identity: str, code: str, message: str) -> None:
+    """Charge a keyed bucket; 429 when exhausted. No-op when the limiter is off."""
+    if not limiter.enabled:
+        return
+    from limits import parse
+    if not limiter.limiter.hit(parse(limit), scope, *identity):
+        raise AppError(code, message, 429)
+
+
+def _client_ip(request: Request) -> str:
+    return (request.client.host if request.client else "unknown")
 
 
 # ── Schemas ──────────────────────────────────────────────────────────────────
@@ -649,6 +671,10 @@ async def storefront_menu(
 @public_router.post("/{slug}/orders", response_model=OrderOut, status_code=201)
 @limiter.shared_limit(ORDER_IP_LIMIT, scope="online_order_ip")
 async def submit_order(slug: str, request: Request, body: OrderIn, db: AsyncSession = Depends(get_db)):
+    # Strict, per (IP, idempotency key): stops a retry/replay storm on one order
+    # without limiting the other customers sharing this IP.
+    _hit(ORDER_KEY_LIMIT, "online_order_key", _client_ip(request), body.idempotency_key,
+         code="TOO_MANY_REQUESTS", message="Too many attempts for this order. Please wait a moment.")
     business = await _storefront_business(db, slug)
     business_id = business.id
     if body.website:
@@ -827,8 +853,13 @@ async def resolve_domain(
 async def track_order(token: str, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
     response.headers["Cache-Control"] = "private, no-store"
     response.headers["Referrer-Policy"] = "no-referrer"
+    ip = _client_ip(request)
     if not TOKEN_RE.fullmatch(token or ""):
+        _hit(TRACK_MISS_LIMIT, "online_track_miss", ip, code="TOO_MANY_REQUESTS",
+             message="Too many lookups. Please wait a moment.")
         raise NotFoundError("Order")
+    _hit(TRACK_TOKEN_LIMIT, "online_track_token", hashlib.sha256(token.encode()).hexdigest()[:32],
+         code="TOO_MANY_REQUESTS", message="Please wait a few seconds before refreshing again.")
     row = (await db.execute(
         select(OnlineOrder, Order, Business)
         .join(Order, (Order.id == OnlineOrder.order_id) & (Order.business_id == OnlineOrder.business_id))
@@ -837,6 +868,8 @@ async def track_order(token: str, request: Request, response: Response, db: Asyn
         .where(OnlineOrder.tracking_token == token)
     )).one_or_none()
     if row is None:
+        _hit(TRACK_MISS_LIMIT, "online_track_miss", ip, code="TOO_MANY_REQUESTS",
+             message="Too many lookups. Please wait a moment.")
         raise NotFoundError("Order")
     _, order, business = row
     items = []

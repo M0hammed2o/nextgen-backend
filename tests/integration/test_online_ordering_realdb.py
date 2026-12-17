@@ -522,14 +522,16 @@ class TestRateLimit:
         limiter.reset()
         limiter.enabled = True
         try:
+            # Per-IP ceiling is 120/min (venue Wi-Fi: many customers behind one IP; see
+            # test_online_rate_limits_realdb.py). The strict limit is per (IP, idempotency key).
             codes = []
-            for _ in range(12):
+            for _ in range(124):
                 r = await client.post(f"/v1/online/{shop['biz'].slug}/orders",
                                       json=_order_body(shop, customer_name="Rate Test"))
                 codes.append(r.status_code)
-            assert codes[:10] == [201] * 10
-            assert 429 in codes[10:]
-            assert await _count_orders(db, shop["biz"]) == 10
+            assert codes[:120] == [201] * 120
+            assert 429 in codes[120:]
+            assert await _count_orders(db, shop["biz"]) == 120
         finally:
             limiter.enabled = False
             limiter.reset()

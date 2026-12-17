@@ -73,7 +73,7 @@ class TestUnboundStaffIsRefused:
                                    json=_sale(aicha))).json()
         assert till["id"]
         r = await client.post(f"/v1/business/orders/{order['id']}/status",
-                              headers=_h(aicha, U2, loc=aicha["dubai"]), json={"status": "COMPLETED"})
+                              headers=_h(aicha, U2, loc=aicha["dubai"]), json={"status": "IN_PROGRESS"})
         assert r.status_code == 409 and _code(r) == "REGISTER_REQUIRED", r.text
         r = await client.patch(f"/v1/business/orders/{order['id']}/payment",
                                headers=_h(aicha, U2, loc=aicha["dubai"]), json={"payment_status": "PAID"})
@@ -147,7 +147,7 @@ class TestJoinSharedRegister:
                               json={"reason": "No sale", "register_id": till["id"], "client_event_id": "e-2"})
         assert r.status_code == 201, r.text
         order = (await client.post(f"{POS}/orders", headers=h, json=_sale(aicha))).json()
-        r = await client.post(f"/v1/business/orders/{order['id']}/status", headers=h, json={"status": "COMPLETED"})
+        r = await client.post(f"/v1/business/orders/{order['id']}/status", headers=h, json={"status": "IN_PROGRESS"})
         assert r.status_code == 200, r.text
 
     async def test_join_is_idempotent_and_audited(self, db, client, aicha):
@@ -235,7 +235,7 @@ class TestManagersAreUnrestricted:
             r = await client.post(f"{POS}/orders", headers=h, json=_sale(aicha))
             assert r.status_code == 201 and r.json()["location_id"] == str(loc.id), r.text
             r = await client.post(f"/v1/business/orders/{r.json()['id']}/status", headers=h,
-                                  json={"status": "COMPLETED"})
+                                  json={"status": "IN_PROGRESS"})
             assert r.status_code == 200, r.text
 
 

@@ -142,8 +142,8 @@ async def test_alembic_down_then_up_keeps_preexisting_rows_null(db):  # noqa: F8
     """The real migration, not a replay of its DDL: rows that exist before 0058e runs must read NULL after it."""
     current = _alembic("current")
     assert current.returncode == 0, current.stderr[-2000:]
-    if "0058e_kitchen_ticket_overrides" not in current.stdout:
-        pytest.fail("test database must be at head 0058e_kitchen_ticket_overrides before this test (alembic upgrade head)")
+    if "0058f_staff_register_binding" not in current.stdout:
+        pytest.fail("test database must be at head 0058f_staff_register_binding before this test (alembic upgrade head)")
     bid = await _mk(db)
     upgraded = False
     try:

@@ -123,3 +123,31 @@ class TillCashMovement(Base, UUIDPrimaryKeyMixin):
         DateTime(timezone=True), nullable=False,
         default=lambda: __import__("datetime").datetime.now(__import__("datetime").timezone.utc),
     )
+
+
+class TillSessionOperator(Base, UUIDPrimaryKeyMixin):
+    """A STAFF user who explicitly JOINED an open register (migration 0058f).
+
+    The server-side authorisation for STAFF is: locations of the OPEN registers
+    they opened plus those they currently joined (left_at IS NULL). Never
+    deleted by the app; leaving or closing the register sets ``left_at``."""
+    __tablename__ = "till_session_operators"
+    __table_args__ = (
+        Index("uq_till_session_operators_one_active", "till_session_id", "user_id", unique=True,
+              postgresql_where=text("left_at IS NULL")),
+        Index("ix_till_session_operators_business_user_active", "business_id", "user_id",
+              postgresql_where=text("left_at IS NULL")),
+    )
+
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("businesses.id", ondelete="CASCADE"), nullable=False)
+    till_session_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("till_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    location_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("business_locations.id", ondelete="SET NULL"), nullable=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    joined_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False,
+        default=lambda: __import__("datetime").datetime.now(__import__("datetime").timezone.utc),
+    )
+    left_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -214,6 +214,12 @@ class TestCrossLocationMutation:
     async def test_staff_at_other_location_cannot_change_status(self, client, aicha):
         order = await self._order_at(client, aicha, aicha["summer"])
         assert order["status"] == "ACCEPTED"  # prep instructions -> kitchen
+        # No register of their own yet: refused outright (final review, 2026-12-17: 409 REGISTER_REQUIRED).
+        r = await client.post(f"/v1/business/orders/{order['id']}/status",
+                              headers=_h(aicha, "STAFF", aicha["dubai"]), json={"status": "IN_PROGRESS"})
+        assert r.status_code == 409 and r.json()["error"]["code"] == "REGISTER_REQUIRED"
+        # Bound to Dubai Souk: Summer Souk's order is another location's.
+        dubai_till = await _open(client, aicha, aicha["dubai"], register="Front")
         r = await client.post(f"/v1/business/orders/{order['id']}/status",
                               headers=_h(aicha, "STAFF", aicha["dubai"]), json={"status": "IN_PROGRESS"})
         assert r.status_code == 403 and r.json()["error"]["code"] == "LOCATION_MISMATCH"
@@ -222,7 +228,11 @@ class TestCrossLocationMutation:
         r = await client.post(f"/v1/business/orders/{order['id']}/status",
                               headers=_h(aicha, "STAFF"), json={"status": "IN_PROGRESS"})
         assert r.status_code == 403
-        # Own location (the staff user has their own register there): allowed.
+        # Own location (the staff user has their own register there): allowed. They end the Dubai
+        # register first (a bound STAFF user cannot open at a second location).
+        r = await client.post(f"/v1/business/pos/till/{dubai_till['id']}/close", headers=_h(aicha, "STAFF", aicha["dubai"]),
+                              json={"counted_cash_cents": 10000})
+        assert r.status_code == 200, r.text
         # Manager elsewhere: allowed.
         await _open(client, aicha, aicha["summer"], register="Front")
         r = await client.post(f"/v1/business/orders/{order['id']}/status",

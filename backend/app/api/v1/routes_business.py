@@ -122,6 +122,8 @@ class BusinessSettingsResponse(BaseModel):
     receipt_copies: int = 1
     print_kitchen_receipt: bool = False
     kitchen_ticket_mode: str | None = None
+    # Migration 0058f: NULL = no limit on a STAFF cash-out.
+    staff_cash_out_limit_cents: int | None = None
     receipt_config_json: dict | None = None
     receipt_reference_asset_id: uuid.UUID | None = None
     menu_reference_asset_id: uuid.UUID | None = None
@@ -241,6 +243,7 @@ class BusinessSettingsResponse(BaseModel):
             receipt_copies=b.receipt_copies,
             print_kitchen_receipt=b.print_kitchen_receipt,
             kitchen_ticket_mode=b.kitchen_ticket_mode,
+            staff_cash_out_limit_cents=getattr(b, "staff_cash_out_limit_cents", None),
             receipt_config_json=b.receipt_config_json,
             receipt_reference_asset_id=b.receipt_reference_asset_id,
             menu_reference_asset_id=b.menu_reference_asset_id,
@@ -367,6 +370,8 @@ class BusinessSettingsUpdate(BaseModel):
     receipt_copies: int | None = Field(default=None, ge=1, le=5)
     print_kitchen_receipt: bool | None = None
     kitchen_ticket_mode: Literal["CONSOLIDATED", "PER_LINE", "PER_UNIT"] | None = None
+    # Explicit null clears the limit (= no limit); omitted = unchanged.
+    staff_cash_out_limit_cents: int | None = Field(default=None, ge=0, le=100_000_000)
     receipt_config_json: dict | None = None
     wastage_approval_threshold_cents: int | None = Field(default=None, ge=0)
     # Onboarding reference documents the restaurant uploads about itself.

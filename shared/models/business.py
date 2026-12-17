@@ -497,6 +497,11 @@ class Business(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     pos_custom_items_enabled: Mapped[bool] = mapped_column(
         Boolean, default=False, nullable=False, server_default="false",
     )
+    # Migration 0058f. NULL = no limit (default). Applies to STAFF CASH_OUT only.
+    staff_cash_out_limit_cents: Mapped[int | None] = mapped_column(
+        Integer, nullable=True,
+        comment="NULL = no limit. Max single CASH_OUT a STAFF user may record on a register; owner/manager unlimited",
+    )
     pos_enabled: Mapped[bool] = mapped_column(
         Boolean, default=True, nullable=False, server_default="true",
         comment="Master switch for the POS/till module. When false, every "

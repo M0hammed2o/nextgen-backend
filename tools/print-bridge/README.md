@@ -139,6 +139,12 @@ Since 1.1.0 (2026-12-16):
   units; default 0x19/0xFA, i.e. `1B 70 00 19 FA`). It never forwards
   arbitrary bytes, and answers **409 `drawer_not_supported`** unless that
   printer's `capabilities.supports_drawer` is true.
+Since 1.1.1 (2026-12-17): the dedupe identity is **(printer profile, job_id)**,
+not `job_id` alone, so one order id can print once on the receipt printer and
+once on the kitchen printer. A repeat on the SAME printer is still a duplicate,
+and a failed send releases only that printer's claim. Entries written by 1.1.0
+(job_id only) are ignored after the upgrade (a repeat inside 24 h may print once).
+
 - The staff till's printer test screen (`/printer-test`) talks to this
   bridge; see the client kit's HARDWARE_SETUP_GUIDE.md.
 

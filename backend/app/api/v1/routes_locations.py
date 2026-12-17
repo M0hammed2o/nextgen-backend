@@ -8,7 +8,7 @@ import uuid
 from typing import Literal
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,15 +31,31 @@ class DayHoursIn(BaseModel):
     close: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
+class DrawerProfileIn(BaseModel):
+    """Cash-drawer kick for this location's receipt printer (ESC p m t1 t2)."""
+    model_config = ConfigDict(extra="forbid")
+    enabled: StrictBool = False
+    pin: Literal[2, 5] = 2
+    on_ms: int = Field(default=50, ge=1, le=510)    # the bridge sends ms/2 as one byte (0..255)
+    off_ms: int = Field(default=500, ge=1, le=510)
+
+
 class PrinterProfileIn(BaseModel):
-    """Stored only; the printing module reads it. Unknown keys are kept so
-    the printing module can extend the shape without a backend change."""
+    """Per-location printer profile read by the staff till and the print bridge.
+
+    Known keys are validated. Other keys (written by the printing module) are
+    kept as given. PATCH replaces the whole profile."""
     model_config = ConfigDict(extra="allow")
+    protocol: Literal["browser", "escpos"] | None = None
+    paper_width_mm: Literal[58, 80] | None = None
+    cutter: StrictBool | None = None
+    bridge_printer: str | None = Field(default=None, min_length=1, max_length=120)
+    drawer: DrawerProfileIn | None = None
+    # Earlier keys, still accepted and validated.
     printer_name: str | None = Field(default=None, max_length=120)
     connection: Literal["network", "usb", "bluetooth", "browser"] | None = None
     ip_address: str | None = Field(default=None, max_length=64)
-    paper_width_mm: Literal[58, 80] | None = None
-    auto_print_kitchen: bool | None = None
+    auto_print_kitchen: StrictBool | None = None
 
 
 class LocationOut(BaseModel):
@@ -56,6 +72,8 @@ class LocationOut(BaseModel):
     printer_profile: dict | None
     qr_asset_url: str | None
     public_url: str | None = None
+    # open | paused | closed (online ordering only; hours apply on top of 'open')
+    online_mode: Literal["open", "paused", "closed"] = "open"
 
 
 class LocationPatch(BaseModel):
@@ -64,6 +82,7 @@ class LocationPatch(BaseModel):
     address_label: str | None = Field(default=None, max_length=200)
     online_enabled: bool | None = None
     online_paused: bool | None = None
+    online_mode: Literal["open", "paused", "closed"] | None = None
     hours: dict[str, DayHoursIn | None] | None = None
     use_business_hours: bool | None = None
     prep_minutes: int | None = Field(default=None, ge=1, le=240)
@@ -88,6 +107,7 @@ def _out(loc: BusinessLocation, business: Business | None) -> LocationOut:
         is_active=loc.is_active, online_enabled=loc.online_enabled, online_paused=loc.online_paused,
         hours=loc.hours, prep_minutes=loc.prep_minutes, sort_order=loc.sort_order,
         printer_profile=loc.printer_profile, qr_asset_url=loc.qr_asset_url, public_url=public,
+        online_mode="closed" if not loc.online_enabled else ("paused" if loc.online_paused else "open"),
     )
 
 
@@ -119,6 +139,11 @@ async def update_location(
     if loc is None:
         raise NotFoundError("Location", str(location_id))
     data = body.model_dump(exclude_unset=True)
+    if body.online_mode is not None:
+        # One switch for the UI; the two raw flags stay writable for old clients.
+        data["online_enabled"] = body.online_mode != "closed"
+        data["online_paused"] = body.online_mode == "paused"
+    data.pop("online_mode", None)
     changed: dict = {}
     for field in ("name", "address_label", "online_enabled", "online_paused", "prep_minutes", "qr_asset_url"):
         if field in data and data[field] is not None:
