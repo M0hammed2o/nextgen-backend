@@ -15,11 +15,17 @@ import sys
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from scripts._seed_safety import (  # noqa: E402
+    PIN_MIN_LENGTH,
+    declare_fixture_credential,
+    require_local_or_confirmed,
+    required_fixture_credential,
+)
 
 OWNER_EMAIL = "owner@splitpay-e2e-b.co.za"
-OWNER_PASSWORD = "SplitPayE2EB2026!Owner"
+OWNER_PASSWORD_ENV = declare_fixture_credential("NEXTGEN_SEED_SPLIT_PAYMENTS_E2E_TENANT_B_OWNER_PASSWORD")
 CASHIER_NAME = "E2E Cashier B"
-CASHIER_PIN = "8888"
+CASHIER_PIN_ENV = declare_fixture_credential("NEXTGEN_SEED_SPLIT_PAYMENTS_E2E_TENANT_B_CASHIER_PIN")
 
 
 async def seed() -> None:
@@ -32,6 +38,11 @@ async def seed() -> None:
     from shared.utils import generate_business_code
 
     settings = get_settings()
+    require_local_or_confirmed(settings.DATABASE_URL, "scripts/seed_split_payments_e2e_tenant_b.py")
+    # Credentials come only from the environment (no default); exit 2 if missing.
+    OWNER_PASSWORD = required_fixture_credential(OWNER_PASSWORD_ENV)
+    CASHIER_PIN = required_fixture_credential(CASHIER_PIN_ENV, min_length=PIN_MIN_LENGTH)
+
     engine = create_async_engine(settings.DATABASE_URL)
     session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
@@ -89,8 +100,8 @@ async def seed() -> None:
     await engine.dispose()
     print("\nSeed complete.")
     print(f"Business code: {business.business_code}")
-    print(f"Owner: {OWNER_EMAIL} / {OWNER_PASSWORD}")
-    print(f"Cashier: {CASHIER_NAME} / PIN {CASHIER_PIN}")
+    print(f"Owner: {OWNER_EMAIL} / (password set from ${OWNER_PASSWORD_ENV})")
+    print(f"Cashier: {CASHIER_NAME} / (PIN set from ${CASHIER_PIN_ENV})")
 
 
 if __name__ == "__main__":

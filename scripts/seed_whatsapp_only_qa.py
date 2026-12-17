@@ -26,21 +26,28 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from scripts._seed_safety import (  # noqa: E402
+    PIN_MIN_LENGTH,
+    SUPER_ADMIN_MIN_LENGTH,
+    declare_fixture_credential,
+    require_local_or_confirmed,
+    required_fixture_credential,
+)
 
 WA_OWNER_EMAIL = "owner@wa-only-qa.co.za"
-WA_OWNER_PASSWORD = "WaOnlyQA2026!Owner"
+WA_OWNER_PASSWORD_ENV = declare_fixture_credential("NEXTGEN_SEED_WHATSAPP_ONLY_QA_WA_OWNER_PASSWORD")
 WA_MANAGER_EMAIL = "manager@wa-only-qa.co.za"
-WA_MANAGER_PASSWORD = "WaOnlyQA2026!Manager"
+WA_MANAGER_PASSWORD_ENV = declare_fixture_credential("NEXTGEN_SEED_WHATSAPP_ONLY_QA_WA_MANAGER_PASSWORD")
 WA_STAFF_NAME = "WA QA Staff"
-WA_STAFF_PIN = "4321"
+WA_STAFF_PIN_ENV = declare_fixture_credential("NEXTGEN_SEED_WHATSAPP_ONLY_QA_WA_STAFF_PIN")
 
 POS_OWNER_EMAIL = "owner@pos-regression-qa.co.za"
-POS_OWNER_PASSWORD = "PosRegQA2026!Owner"
+POS_OWNER_PASSWORD_ENV = declare_fixture_credential("NEXTGEN_SEED_WHATSAPP_ONLY_QA_POS_OWNER_PASSWORD")
 POS_STAFF_NAME = "POS QA Staff"
-POS_STAFF_PIN = "1234"
+POS_STAFF_PIN_ENV = declare_fixture_credential("NEXTGEN_SEED_WHATSAPP_ONLY_QA_POS_STAFF_PIN")
 
 SUPER_ADMIN_EMAIL = "superadmin@nextgen-qa.co.za"
-SUPER_ADMIN_PASSWORD = "SuperAdminQA2026!"
+SUPER_ADMIN_PASSWORD_ENV = declare_fixture_credential("NEXTGEN_SEED_WHATSAPP_ONLY_QA_SUPER_ADMIN_PASSWORD")
 
 
 async def seed() -> None:
@@ -59,6 +66,14 @@ async def seed() -> None:
     from shared.utils import generate_business_code
 
     settings = get_settings()
+    require_local_or_confirmed(settings.DATABASE_URL, "scripts/seed_whatsapp_only_qa.py")
+    # Credentials come only from the environment (no default); exit 2 if missing.
+    WA_OWNER_PASSWORD = required_fixture_credential(WA_OWNER_PASSWORD_ENV)
+    WA_MANAGER_PASSWORD = required_fixture_credential(WA_MANAGER_PASSWORD_ENV)
+    WA_STAFF_PIN = required_fixture_credential(WA_STAFF_PIN_ENV, min_length=PIN_MIN_LENGTH)
+    POS_OWNER_PASSWORD = required_fixture_credential(POS_OWNER_PASSWORD_ENV)
+    POS_STAFF_PIN = required_fixture_credential(POS_STAFF_PIN_ENV, min_length=PIN_MIN_LENGTH)
+    SUPER_ADMIN_PASSWORD = required_fixture_credential(SUPER_ADMIN_PASSWORD_ENV, min_length=SUPER_ADMIN_MIN_LENGTH)
     engine = create_async_engine(settings.DATABASE_URL)
     session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
@@ -406,13 +421,13 @@ async def seed() -> None:
     await engine.dispose()
     print("\nSeed complete.")
     print(f"WA-only business code: {wa_business.business_code}")
-    print(f"  Owner:   {WA_OWNER_EMAIL} / {WA_OWNER_PASSWORD}")
-    print(f"  Manager: {WA_MANAGER_EMAIL} / {WA_MANAGER_PASSWORD}")
-    print(f"  Staff:   {WA_STAFF_NAME} / PIN {WA_STAFF_PIN}")
+    print(f"  Owner:   {WA_OWNER_EMAIL} / (password set from ${WA_OWNER_PASSWORD_ENV})")
+    print(f"  Manager: {WA_MANAGER_EMAIL} / (password set from ${WA_MANAGER_PASSWORD_ENV})")
+    print(f"  Staff:   {WA_STAFF_NAME} / (PIN set from ${WA_STAFF_PIN_ENV})")
     print(f"Regression business code: {pos_business.business_code}")
-    print(f"  Owner:   {POS_OWNER_EMAIL} / {POS_OWNER_PASSWORD}")
-    print(f"  Staff:   {POS_STAFF_NAME} / PIN {POS_STAFF_PIN}")
-    print(f"Super Admin: {SUPER_ADMIN_EMAIL} / {SUPER_ADMIN_PASSWORD}")
+    print(f"  Owner:   {POS_OWNER_EMAIL} / (password set from ${POS_OWNER_PASSWORD_ENV})")
+    print(f"  Staff:   {POS_STAFF_NAME} / (PIN set from ${POS_STAFF_PIN_ENV})")
+    print(f"Super Admin: {SUPER_ADMIN_EMAIL} / (password set from ${SUPER_ADMIN_PASSWORD_ENV})")
 
 
 if __name__ == "__main__":

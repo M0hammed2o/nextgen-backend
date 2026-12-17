@@ -10,6 +10,12 @@ duplicates data — it only fills in whatever is still missing. Safe to run
 after every local restart.
 
 Run: python -m scripts.seed
+Credentials (no defaults; the script exits 2 naming any that is missing):
+  NEXTGEN_SEED_DEMO_SUPER_ADMIN_PASSWORD  (16+ chars)
+  NEXTGEN_SEED_DEMO_OWNER_PASSWORD        (12+ chars)
+  NEXTGEN_SEED_DEMO_MANAGER_PASSWORD      (12+ chars)
+  NEXTGEN_SEED_DEMO_CASHIER_PIN           (4+ chars)
+Choose your own values; nothing is printed back.
 Requires DATABASE_URL to point at a reachable Postgres with migrations
 already applied (see start-nextgen-testing.ps1, which does both before
 calling this script).
@@ -21,12 +27,19 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from scripts._seed_safety import (  # noqa: E402
+    PIN_MIN_LENGTH,
+    SUPER_ADMIN_MIN_LENGTH,
+    declare_fixture_credential,
+    require_local_or_confirmed,
+    required_fixture_credential,
+)
 
 
-DEMO_OWNER_PASSWORD = "BarnOwl2026!Owner"
-DEMO_MANAGER_PASSWORD = "BarnOwl2026!Manager"
-DEMO_CASHIER_PIN = "1234"
-DEMO_SUPER_ADMIN_PASSWORD = "NextGen2026!Admin"
+DEMO_OWNER_PASSWORD_ENV = declare_fixture_credential("NEXTGEN_SEED_DEMO_OWNER_PASSWORD")
+DEMO_MANAGER_PASSWORD_ENV = declare_fixture_credential("NEXTGEN_SEED_DEMO_MANAGER_PASSWORD")
+DEMO_CASHIER_PIN_ENV = declare_fixture_credential("NEXTGEN_SEED_DEMO_CASHIER_PIN")
+DEMO_SUPER_ADMIN_PASSWORD_ENV = declare_fixture_credential("NEXTGEN_SEED_DEMO_SUPER_ADMIN_PASSWORD")
 
 
 async def seed() -> None:
@@ -51,6 +64,12 @@ async def seed() -> None:
     from shared.utils import generate_business_code
 
     settings = get_settings()
+    require_local_or_confirmed(settings.DATABASE_URL, "scripts/seed.py")
+    # Credentials come only from the environment (no default); exit 2 if missing.
+    DEMO_OWNER_PASSWORD = required_fixture_credential(DEMO_OWNER_PASSWORD_ENV)
+    DEMO_MANAGER_PASSWORD = required_fixture_credential(DEMO_MANAGER_PASSWORD_ENV)
+    DEMO_CASHIER_PIN = required_fixture_credential(DEMO_CASHIER_PIN_ENV, min_length=PIN_MIN_LENGTH)
+    DEMO_SUPER_ADMIN_PASSWORD = required_fixture_credential(DEMO_SUPER_ADMIN_PASSWORD_ENV, min_length=SUPER_ADMIN_MIN_LENGTH)
     engine = create_async_engine(settings.DATABASE_URL)
     session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
@@ -66,7 +85,7 @@ async def seed() -> None:
                 display_name="Super Admin (Demo)",
                 role="SUPER_ADMIN",
             ))
-            print(f"[created] Super admin: admin@nextgendemo.co.za / {DEMO_SUPER_ADMIN_PASSWORD}")
+            print(f"[created] Super admin: admin@nextgendemo.co.za / (password set from ${DEMO_SUPER_ADMIN_PASSWORD_ENV})")
         else:
             print("[exists]  Super admin already present")
         await db.commit()
