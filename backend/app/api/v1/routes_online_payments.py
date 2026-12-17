@@ -138,9 +138,12 @@ button{{display:block;width:100%;padding:.8rem;margin:.5rem 0;font-size:1rem;bor
 </body></html>"""
 
 
-def _page_headers() -> dict:
+def _page_headers(return_origin: str | None = None) -> dict:
+    # Chrome checks form-action against the redirect that follows the POST, so the validated
+    # return origin (fixed at payment creation, never request input) must be allowed as well.
+    action = f"'self' {return_origin}" if return_origin else "'self'"
     return {"Referrer-Policy": "no-referrer", "Cache-Control": "no-store", "X-Frame-Options": "DENY",
-            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"}
+            "Content-Security-Policy": f"default-src 'none'; style-src 'unsafe-inline'; form-action {action}"}
 
 
 async def _sim_payment(db: AsyncSession, reference: str) -> OnlinePayment:
@@ -169,7 +172,7 @@ def _mount_simulated() -> None:
                 f"<button type=\"submit\">Simulate {o}</button></form>"
                 for o in ("success", "fail", "cancel"))
         return HTMLResponse(_PAGE.format(amount=html.escape(amount), reference=html.escape(p.reference), body=body),
-                            headers=_page_headers())
+                            headers=_page_headers(p.return_origin))
 
     @public_router.post("/simulated-checkout/{reference}/{outcome}", include_in_schema=False)
     async def simulated_checkout_outcome(reference: str, outcome: Literal["success", "fail", "cancel"],
