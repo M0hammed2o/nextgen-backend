@@ -336,7 +336,26 @@ class TillSessionResponse(BaseModel):
     register_name: str | None = "Main"
     notes: str | None = None
     closing_summary: dict | None = None
+    # Who opened this register (Ai-CHA 2026-12-17): the name is resolved
+    # server-side from business_users of the same business.
+    opened_by_user_id: uuid.UUID | None = None
+    opened_by_name: str | None = None
     model_config = {"from_attributes": True}
+
+
+class OpenRegisterEntry(BaseModel):
+    """
+    One OPEN register at a location, for the staff "join a register" list.
+    Deliberately minimal: no float, expected cash, variance or notes, so any
+    STAFF member at the business may see it.
+    """
+    id: uuid.UUID
+    register_name: str
+    location_id: uuid.UUID | None
+    location_name: str | None
+    opened_by_user_id: uuid.UUID | None
+    opened_by_name: str | None
+    opened_at: datetime
 
 
 class TillSessionHistoryEntry(BaseModel):
@@ -2281,6 +2300,9 @@ async def _location_names(db: AsyncSession, business_id: uuid.UUID, ids) -> dict
 
 async def _session_response(db: AsyncSession, session: TillSession) -> TillSessionResponse:
     resp = TillSessionResponse.model_validate(session)
+    if session.opened_by_user_id:
+        resp.opened_by_name = (await _staff_names(db, session.business_id, [session.opened_by_user_id])).get(
+            session.opened_by_user_id)
     if session.location_id:
         resp.location_name = (await _location_names(db, session.business_id, [session.location_id])).get(
             session.location_id)
@@ -2353,6 +2375,38 @@ async def get_current_till(
         query = query.where(TillSession.location_id.is_(None))
     session = (await db.execute(query.order_by(TillSession.opened_at.desc()).limit(1))).scalars().first()
     return await _session_response(db, session) if session else None
+
+
+@router.get(
+    "/till/open-registers", response_model=list[OpenRegisterEntry],
+    dependencies=[Depends(require_pos_enabled)],
+)
+async def list_open_registers(
+    location_id: uuid.UUID = Query(..., description="Location whose OPEN registers to list"),
+    user: AuthUser = Depends(require_staff_or_above),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    OPEN registers at one location of the caller's business (business from
+    the JWT only; the location is validated against it). Lets staff join a
+    register from a list instead of typing its name.
+    """
+    loc = await validate_location(db, user.business_id, location_id, require_active=False)
+    rows = (await db.execute(select(TillSession).where(
+        TillSession.business_id == user.business_id,
+        TillSession.status == "OPEN",
+        TillSession.location_id == loc.id,
+    ).order_by(TillSession.register_name, TillSession.opened_at))).scalars().all()
+    names = await _staff_names(db, user.business_id, {s.opened_by_user_id for s in rows})
+    return [
+        OpenRegisterEntry(
+            id=s.id, register_name=s.register_name or "Main", location_id=s.location_id,
+            location_name=loc.name, opened_by_user_id=s.opened_by_user_id,
+            opened_by_name=names.get(s.opened_by_user_id) if s.opened_by_user_id else None,
+            opened_at=s.opened_at,
+        )
+        for s in rows
+    ]
 
 
 @router.post(
