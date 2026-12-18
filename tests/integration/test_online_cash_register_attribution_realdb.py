@@ -45,8 +45,10 @@ async def _online_order(db, t, loc, total=3600, **kw):
 
 
 async def _pay(client, t, order, user=U1, role="STAFF", loc=None, method="CASH", status="PAID"):
-    return await client.patch(f"{ORD}/{order.id}/payment", headers=_h(t, user, role, loc),
-                              json={"payment_status": status, "payment_method": method})
+    body = {"payment_status": status}
+    if method is not None:
+        body["payment_method"] = method
+    return await client.patch(f"{ORD}/{order.id}/payment", headers=_h(t, user, role, loc), json=body)
 
 
 async def _close(client, t, till, user=U1, role="STAFF", loc=None, counted=0):
@@ -193,3 +195,33 @@ class TestUnchangedBehaviour:
         assert r.status_code == 201, r.text
         closed = await _close(client, aicha, till, user=MGR, role="MANAGER", counted=12600)
         assert closed["expected_cash_cents"] == 10000 + 3600 - 1000
+
+
+class TestReviewFindings:
+    async def test_concurrent_pays_write_exactly_one_allocation(self, db, client, aicha):
+        import asyncio
+        till = await _open(client, aicha, aicha["dubai"], user=U1, float_cents=10000)
+        order = await _online_order(db, aicha, aicha["dubai"])
+        rs = await asyncio.gather(*[_pay(client, aicha, order, loc=aicha["dubai"]) for _ in range(4)])
+        assert [r.status_code for r in rs] == [200] * 4, [r.text for r in rs]
+        assert len(await _allocs(db, order)) == 1
+        closed = await _close(client, aicha, till, loc=aicha["dubai"], counted=13600)
+        assert closed["expected_cash_cents"] == 13600 and closed["variance_cents"] == 0
+
+    async def test_reversing_an_attributed_payment_is_refused_and_nothing_changes(self, db, client, aicha):
+        till = await _open(client, aicha, aicha["dubai"], user=MGR, role="MANAGER", float_cents=10000)
+        order = await _online_order(db, aicha, aicha["dubai"])
+        assert (await _pay(client, aicha, order, user=MGR, role="MANAGER")).status_code == 200
+        r = await _pay(client, aicha, order, user=MGR, role="MANAGER", status="UNPAID", method=None)
+        assert r.status_code == 409 and _code(r) == "PAYMENT_ATTRIBUTED_TO_REGISTER", r.text
+        await db.refresh(order)
+        assert order.payment_status == "PAID" and str(order.till_session_id) == till["id"]
+        assert len(await _allocs(db, order)) == 1
+        closed = await _close(client, aicha, till, user=MGR, role="MANAGER", counted=13600)
+        assert closed["expected_cash_cents"] == 13600
+
+    async def test_reversing_an_unattributed_paid_order_still_works_for_a_manager(self, db, client, aicha):
+        order = await _online_order(db, aicha, aicha["dubai"], payment_status="PAID", payment_method="YOCO",
+                                    payment_required=True)
+        r = await _pay(client, aicha, order, user=MGR, role="MANAGER", status="UNPAID", method=None)
+        assert r.status_code == 200, r.text
