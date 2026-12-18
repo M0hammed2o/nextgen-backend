@@ -10,7 +10,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import AliasChoices, BaseModel, Field, model_validator
-from sqlalchemy import select, func, and_
+from sqlalchemy import select, func, and_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1150,7 +1150,7 @@ async def update_payment_status(
         select(Order).where(
             Order.id == order_id,
             Order.business_id == user.business_id,
-        )
+        ).with_for_update()  # serialises concurrent payment PATCHes: the guards below see committed state
     )
     order = result.scalar_one_or_none()
     if not order:
@@ -1184,6 +1184,17 @@ async def update_payment_status(
             403,
         )
 
+    # A register already holds this order's cash/card (till_session_id + allocation): moving it back
+    # to unpaid would leave the till expecting money for an unpaid order. Refuse; the refund/void
+    # flow is the audited way to reverse a till-attributed sale.
+    if old_payment_status == "PAID" and new_status != "PAID" and order.till_session_id is not None:
+        raise AppError(
+            "PAYMENT_ATTRIBUTED_TO_REGISTER",
+            "This payment was recorded against a register; it cannot be set back to unpaid. "
+            "Use the refund or void flow instead.",
+            409,
+        )
+
     was_unpaid = old_payment_status in ("UNPAID", "PENDING")
     payment_required = order.payment_required
 
@@ -1215,7 +1226,20 @@ async def update_payment_status(
         # Same mechanism POS checkout uses: Order.till_session_id plus exactly
         # one pos_payment_allocations row stamped with the register, which is
         # what till close sums into cash/card totals.
-        order.till_session_id = attribute_to.id
+        # Conditional write: only the request that actually flips till_session_id NULL -> register
+        # adds the allocation (belt and braces on top of the row lock above).
+        claimed = await db.execute(
+            update(Order)
+            .where(Order.id == order.id, Order.business_id == user.business_id,
+                   Order.till_session_id.is_(None))
+            .values(till_session_id=attribute_to.id)
+        )
+        if claimed.rowcount == 1:
+            order.till_session_id = attribute_to.id
+            attribute_to_claimed = True
+        else:
+            attribute_to_claimed = False
+    if attribute_to is not None and attribute_to_claimed:
         db.add(POSPaymentAllocation(
             order_id=order.id,
             business_id=user.business_id,

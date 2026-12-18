@@ -115,4 +115,12 @@ tendered = amount, change 0, because the PATCH carries no tender figure). Till c
 - Refusals happen before any change: the order stays UNPAID. A repeat PATCH, an order already PAID (provider
   webhook, or earlier attribution) or already tied to a register is never attributed again (no second row).
 - Other methods (MANUAL, DIRECT_EFT, PAY_ON_COLLECTION, ...) never touch a register. `business_id` is from the JWT.
-- Known gap: correcting PAID back to unpaid does not reverse the allocation (the cash did enter the drawer).
+- Concurrency: the order row is locked (`SELECT ... FOR UPDATE`) for the whole PATCH, and the attribution is a
+  conditional `UPDATE orders SET till_session_id=... WHERE till_session_id IS NULL`; only the request that
+  changes the row writes the allocation, so simultaneous PATCHes produce exactly one row.
+- Reversal: moving a PAID order that is attributed to a register (`till_session_id` set; this includes POS sales)
+  back to a non-PAID status is refused with 409 `PAYMENT_ATTRIBUTED_TO_REGISTER`; use the refund/void flow. This
+  keeps the till's expected cash consistent with the order. Unattributed PAID orders can still be corrected by an
+  owner/manager as before.
+- Accepted behaviour: an order with no location and a STAFF user uses the legacy single till (any open legacy
+  till; several open -> 409 unless `X-Register-Name` picks one).

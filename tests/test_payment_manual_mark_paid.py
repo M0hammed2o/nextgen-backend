@@ -27,6 +27,7 @@ class FakeResult:
     def __init__(self, scalar=None, rows=None):
         self._scalar = scalar
         self._rows = rows or []
+        self.rowcount = 1
 
     def scalar_one_or_none(self):
         return self._scalar
@@ -207,7 +208,7 @@ async def test_unlocated_cash_paid_with_one_open_till_is_attributed_once():
     user = make_user(role="STAFF")
     till = _till(user.business_id)
     order = make_order(user.business_id, payment_status="UNPAID", payment_required=False)
-    db = FakeDB([FakeResult(scalar=order), FakeResult(rows=[till])])
+    db = FakeDB([FakeResult(scalar=order), FakeResult(rows=[till]), FakeResult()])  # lookup, conditional UPDATE
     await update_payment_status(
         order_id=order.id, body=PaymentUpdateRequest(payment_status="PAID", payment_method="CASH"),
         user=user, db=db)
