@@ -97,3 +97,22 @@ Default stays **true** (existing behaviour for every other client). Ai-CHA: set 
 * **L2 (fixed):** lock order is ORDER then PAYMENT everywhere: staff cancel (route locks the order, then `close_for_staff_cancel` locks the payment), `apply_event` (reads the payment unlocked, locks the order, then locks and refreshes the payment) and `expire_overdue` (lists candidates unlocked, locks order then payment SKIP LOCKED, commits per row). Previously `apply_event`/`expire_overdue` took payment then order, so a staff cancel racing a webhook could deadlock.
 * **M2 (OPEN until checked on staging): Render hop count.** `TRUSTED_PROXY_HOPS` defaults to 1 (the client IP is the last `X-Forwarded-For` entry). Whether Render appends exactly one entry could not be confirmed from the build machine. Wrong in one direction (hops too small): the entry is client-supplied, so the rate-limit bucket is forgeable. Wrong in the other (hops too large, or a shorter chain): the code fails closed to the socket peer, so every customer shares the proxy's bucket and a busy venue could throttle itself. Run the staging check in `NextGen-Client-AiCHA/CHATGPT_PRODUCTION_CHECKS.md` (section "Staging checks", S1-S4) before go-live; set `TRUSTED_PROXY_HOPS` to the observed value.
 * **L3 (accepted, non-production only):** the SIMULATED hosted checkout (`GET/POST /v1/online/simulated-checkout/{reference}[/{outcome}]`) is unauthenticated and signs the webhook itself, so anyone holding a payment reference can "pay" it. This is acceptable only because the provider refuses to load, and the routes are not mounted, when `ENVIRONMENT=production` (`validate_enable` also rejects it there). Therefore: never run a shared or customer-facing staging environment with `ENVIRONMENT` other than `production` and real customer traffic, and never enable SIMULATED on a tenant with real orders. Staging check S3 confirms the routes 404 in production.
+
+## Cash/card taken on collection is register money (2026-12-18)
+
+`PATCH /v1/business/orders/{id}/payment` with `payment_status=PAID` and `payment_method` `CASH` or `CARD`,
+on the first transition to PAID, attributes the money to an OPEN register at the ORDER's location, using the
+POS checkout mechanism: `orders.till_session_id` plus exactly one `pos_payment_allocations` row (CASH rows record
+tendered = amount, change 0, because the PATCH carries no tender figure). Till close therefore counts it in
+`expected_cash_cents` (cash) or `closing_summary.card_sales_cents` (card). No migration.
+
+- STAFF: only a register they opened or joined at that location. No register -> 409 `REGISTER_REQUIRED`;
+  bound to another location -> 403 `LOCATION_MISMATCH` (the existing order-location check, unchanged).
+- OWNER/MANAGER: the register named by `X-Register-Name`, else their own open register there, else the only
+  register open there. None open, or several and no way to tell -> 409 `REGISTER_REQUIRED`.
+- An order with no location uses the legacy single till; if none is open the payment is recorded unattributed
+  exactly as before (tenants that never run the till keep working); several open -> 409.
+- Refusals happen before any change: the order stays UNPAID. A repeat PATCH, an order already PAID (provider
+  webhook, or earlier attribution) or already tied to a register is never attributed again (no second row).
+- Other methods (MANUAL, DIRECT_EFT, PAY_ON_COLLECTION, ...) never touch a register. `business_id` is from the JWT.
+- Known gap: correcting PAID back to unpaid does not reverse the allocation (the cash did enter the drawer).

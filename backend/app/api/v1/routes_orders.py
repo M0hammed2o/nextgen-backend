@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.core.config import get_settings
 from backend.app.core.errors import AppError, InvalidTransitionError, NotFoundError
 from backend.app.pos.locations import (
+    CROSS_LOCATION_ROLES,
     PosLocationContext,
     assert_can_mutate_order_location,
     pos_location_context,
@@ -41,7 +42,8 @@ from shared.models.business import Business
 from shared.models.order import Order, OrderEvent, OrderItem
 from shared.models.online_payment import OnlinePayment
 from shared.models.order_refund import OrderRefund
-from shared.models.till import TillSession
+from shared.models.pos_payment import POSPaymentAllocation
+from shared.models.till import TillSession, TillSessionOperator
 from shared.pricing.engine import apply_vat_to_total
 from shared.utils import format_order_number
 
@@ -1057,6 +1059,72 @@ class PaymentUpdateRequest(BaseModel):
     )
 
 
+# Methods that put money into a register when staff record them on collection.
+_REGISTER_PAYMENT_METHODS = ("CASH", "CARD")
+
+
+async def _resolve_collection_register(
+    db: AsyncSession, user: AuthUser, order: Order, pos_ctx: PosLocationContext | None,
+) -> TillSession | None:
+    """
+    The OPEN register that takes money staff collect on an already-placed
+    (online) order, scoped to the ORDER'S location. business_id comes from the
+    JWT only; the location is the order's own, never a header/body claim.
+
+    - STAFF: only a register they opened or joined at that location (their
+      server-side binding; `assert_can_mutate_order_location` has already
+      refused unbound/other-location staff with 409/403).
+    - OWNER/MANAGER: the X-Register-Name register if given, else their own
+      open register there, else the only one open there; several open and no
+      way to tell -> 409 REGISTER_REQUIRED; none -> 409 REGISTER_REQUIRED.
+    - An order without a location uses the legacy single till; if no till is
+      open there the payment is recorded unattributed exactly as before
+      (tenants that never run the till keep working).
+    """
+    query = select(TillSession).where(
+        TillSession.business_id == user.business_id,
+        TillSession.status == "OPEN",
+    ).with_for_update()
+    if order.location_id is not None:
+        query = query.where(TillSession.location_id == order.location_id)
+    sessions = list((await db.execute(query.order_by(TillSession.opened_at))).scalars().all())
+    name = pos_ctx.register_name if isinstance(pos_ctx, PosLocationContext) else None
+
+    if order.location_id is None:
+        if not sessions:
+            return None
+        pool = [s for s in sessions if s.register_name == name] if name else sessions
+    else:
+        staff = user.role not in CROSS_LOCATION_ROLES
+        mine = [s for s in sessions if s.opened_by_user_id == user.user_id]
+        if staff and sessions:
+            joined = set((await db.execute(
+                select(TillSessionOperator.till_session_id).where(
+                    TillSessionOperator.business_id == user.business_id,
+                    TillSessionOperator.user_id == user.user_id,
+                    TillSessionOperator.left_at.is_(None),
+                    TillSessionOperator.till_session_id.in_([s.id for s in sessions]),
+                ))).scalars().all())
+            mine = [s for s in sessions if s.opened_by_user_id == user.user_id or s.id in joined]
+        if staff:
+            pool = mine
+        elif name:
+            pool = sessions
+        else:
+            pool = mine or sessions
+        if len(pool) > 1 and name:
+            pool = [s for s in pool if s.register_name == name]
+    if len(pool) == 1:
+        return pool[0]
+    raise AppError(
+        "REGISTER_REQUIRED",
+        "More than one register is open here - choose your register" if pool else
+        "Open a register at this order's location before recording cash or card taken on collection.",
+        409,
+        details={"location_id": str(order.location_id) if order.location_id else None},
+    )
+
+
 @router.patch("/{order_id}/payment", response_model=OrderResponse)
 async def update_payment_status(
     order_id: uuid.UUID,
@@ -1119,6 +1187,22 @@ async def update_payment_status(
     was_unpaid = old_payment_status in ("UNPAID", "PENDING")
     payment_required = order.payment_required
 
+    # Cash/card taken at collection on an online order is register money:
+    # resolve the register BEFORE mutating, so a refusal (409/403) leaves the
+    # order untouched. Only the first transition to PAID attributes (a repeat
+    # PATCH is a replay and never adds a second allocation); orders already
+    # PAID (e.g. cleared by the payment provider) and orders already tied to a
+    # register are never touched.
+    attribute_to: TillSession | None = None
+    if (
+        new_status == "PAID"
+        and old_payment_status != "PAID"
+        and body.payment_method in _REGISTER_PAYMENT_METHODS
+        and order.till_session_id is None
+        and (order.total_cents or 0) > 0
+    ):
+        attribute_to = await _resolve_collection_register(db, user, order, pos_ctx)
+
     order.payment_status = new_status
     if body.payment_method is not None:
         order.payment_method = body.payment_method
@@ -1126,6 +1210,27 @@ async def update_payment_status(
         order.payment_reference = body.payment_reference
     if new_status == "PAID" and order.paid_at is None:
         order.paid_at = datetime.now(timezone.utc)
+
+    if attribute_to is not None:
+        # Same mechanism POS checkout uses: Order.till_session_id plus exactly
+        # one pos_payment_allocations row stamped with the register, which is
+        # what till close sums into cash/card totals.
+        order.till_session_id = attribute_to.id
+        db.add(POSPaymentAllocation(
+            order_id=order.id,
+            business_id=user.business_id,
+            till_session_id=attribute_to.id,
+            payment_method=body.payment_method,
+            amount_cents=order.total_cents,
+            # The PATCH carries no tender figure: record the exact amount as
+            # tendered (ck_pos_payment_allocations_cash_covers_amount requires
+            # a CASH row to have cash_tendered_cents >= amount_cents).
+            cash_tendered_cents=(order.total_cents if body.payment_method == "CASH" else None),
+            change_due_cents=(0 if body.payment_method == "CASH" else None),
+            payment_reference=body.payment_reference,
+            created_by_user_id=user.user_id,
+            created_at=order.paid_at,
+        ))
 
     # A MANUAL confirmation overrides the online-payment flow the order was
     # actually placed under (payment_required=True) — worth its own event

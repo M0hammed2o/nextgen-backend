@@ -24,11 +24,18 @@ from shared.models.order import Order, OrderEvent
 
 
 class FakeResult:
-    def __init__(self, scalar=None):
+    def __init__(self, scalar=None, rows=None):
         self._scalar = scalar
+        self._rows = rows or []
 
     def scalar_one_or_none(self):
         return self._scalar
+
+    def scalars(self):
+        return self
+
+    def all(self):
+        return list(self._rows)
 
 
 class FakeDB:
@@ -128,7 +135,7 @@ async def test_non_manual_payment_method_writes_no_order_event():
     """No behaviour change for the existing CASH/CARD/etc. path."""
     user = make_user(role="STAFF")
     order = make_order(user.business_id, payment_status="UNPAID", payment_required=False)
-    db = FakeDB([FakeResult(scalar=order)])
+    db = FakeDB([FakeResult(scalar=order), FakeResult()])  # 2nd: open-register lookup (none open)
 
     await update_payment_status(
         order_id=order.id,
@@ -173,3 +180,73 @@ async def test_staff_still_cannot_revert_a_paid_order_even_with_manual():
 def test_still_rejects_unknown_payment_method_values():
     with pytest.raises(Exception):
         PaymentUpdateRequest(payment_status="PAID", payment_method="BITCOIN")
+
+
+# ── Register attribution for an UNLOCATED order (legacy single till) ───────
+
+from shared.models.pos_payment import POSPaymentAllocation  # noqa: E402
+from shared.models.till import TillSession  # noqa: E402
+
+
+def _till(business_id, name="Main"):
+    t = TillSession()
+    t.id = uuid.uuid4()
+    t.business_id = business_id
+    t.status = "OPEN"
+    t.register_name = name
+    t.opened_by_user_id = uuid.uuid4()
+    t.location_id = None
+    return t
+
+
+def _allocs(db):
+    return [o for o in db.added if isinstance(o, POSPaymentAllocation)]
+
+
+async def test_unlocated_cash_paid_with_one_open_till_is_attributed_once():
+    user = make_user(role="STAFF")
+    till = _till(user.business_id)
+    order = make_order(user.business_id, payment_status="UNPAID", payment_required=False)
+    db = FakeDB([FakeResult(scalar=order), FakeResult(rows=[till])])
+    await update_payment_status(
+        order_id=order.id, body=PaymentUpdateRequest(payment_status="PAID", payment_method="CASH"),
+        user=user, db=db)
+    (alloc,) = _allocs(db)
+    assert order.till_session_id == till.id and alloc.till_session_id == till.id
+    assert alloc.payment_method == "CASH" and alloc.amount_cents == order.total_cents
+    assert alloc.cash_tendered_cents == order.total_cents and alloc.change_due_cents == 0
+    assert alloc.business_id == user.business_id
+
+
+async def test_unlocated_cash_with_two_open_tills_is_409_and_order_untouched():
+    user = make_user(role="STAFF")
+    order = make_order(user.business_id, payment_status="UNPAID", payment_required=False)
+    db = FakeDB([FakeResult(scalar=order),
+                 FakeResult(rows=[_till(user.business_id, "A"), _till(user.business_id, "B")])])
+    with pytest.raises(AppError) as exc:
+        await update_payment_status(
+            order_id=order.id, body=PaymentUpdateRequest(payment_status="PAID", payment_method="CASH"),
+            user=user, db=db)
+    assert exc.value.code == "REGISTER_REQUIRED" and exc.value.status_code == 409
+    assert order.payment_status == "UNPAID" and order.paid_at is None and db.commits == 0
+
+
+async def test_repeat_paid_patch_never_adds_a_second_allocation():
+    user = make_user(role="STAFF")
+    order = make_order(user.business_id, payment_status="PAID", payment_required=False,
+                       till_session_id=uuid.uuid4())
+    db = FakeDB([FakeResult(scalar=order)])  # no register lookup at all on a replay
+    await update_payment_status(
+        order_id=order.id, body=PaymentUpdateRequest(payment_status="PAID", payment_method="CASH"),
+        user=user, db=db)
+    assert _allocs(db) == []
+
+
+async def test_non_register_method_does_not_look_up_a_register():
+    user = make_user(role="STAFF")
+    order = make_order(user.business_id, payment_status="UNPAID")
+    db = FakeDB([FakeResult(scalar=order)])
+    await update_payment_status(
+        order_id=order.id, body=PaymentUpdateRequest(payment_status="PAID", payment_method="MANUAL"),
+        user=user, db=db)
+    assert _allocs(db) == [] and order.till_session_id is None

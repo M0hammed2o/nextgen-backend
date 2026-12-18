@@ -28,11 +28,18 @@ from shared.models.order import Order
 
 
 class FakeResult:
-    def __init__(self, scalar=None):
+    def __init__(self, scalar=None, rows=None):
         self._scalar = scalar
+        self._rows = rows or []
 
     def scalar_one_or_none(self):
         return self._scalar
+
+    def scalars(self):
+        return self
+
+    def all(self):
+        return list(self._rows)
 
 
 class FakeDB:
@@ -87,7 +94,7 @@ def make_order(business_id, payment_status="UNPAID", **overrides):
 async def test_staff_can_mark_unpaid_order_paid():
     user = make_user(role="STAFF")
     order = make_order(user.business_id, payment_status="UNPAID")
-    db = FakeDB([FakeResult(scalar=order)])
+    db = FakeDB([FakeResult(scalar=order), FakeResult()])  # 2nd: open-register lookup (none open)
 
     result = await update_payment_status(
         order_id=order.id,
@@ -101,7 +108,7 @@ async def test_staff_can_mark_unpaid_order_paid():
 async def test_staff_can_mark_pending_order_paid():
     user = make_user(role="STAFF")
     order = make_order(user.business_id, payment_status="PENDING")
-    db = FakeDB([FakeResult(scalar=order)])
+    db = FakeDB([FakeResult(scalar=order), FakeResult()])  # 2nd: open-register lookup (none open)
 
     result = await update_payment_status(
         order_id=order.id,
